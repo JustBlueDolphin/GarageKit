@@ -170,10 +170,92 @@ fn joaat(name: &str) -> u32 {
     h.wrapping_add(h << 15)
 }
 
+/// Whether a legacy texture's levels sit exactly where the game expects them: each level's slot is
+/// the previous one quartered, starting at `stride * height`. Levels past the block-format floor
+/// (the legacy sub-4x4 tail) may only hold a 16-byte tail.
+fn legacy_layout_exact(format: TextureFormat, width: u32, height: u32, stride: u32, mips: u8) -> bool {
+    let levels = mips.min(max_mips(width, height, format));
+    let mut slot = stride as usize * height as usize;
+    for l in 0..mips {
+        let dim = |v: u32| v.checked_shr(l.into()).unwrap_or(0).max(1) as usize;
+        let want = level_bytes(format, dim(width), dim(height));
+        if (l < levels && slot != want) || (l >= levels && slot > 16) {
+            return false;
+        }
+        slot /= 4;
+    }
+    true
+}
+
+/// Whether another texture header (not just another reference to the same one) points into this
+/// texture's pixel data; changing the layout would leave that header reading the wrong bytes.
+fn shares_pixels(res: &Resource, found: &[Located], target: &Located) -> Result<bool> {
+    let r = res.reader();
+    let span = |info: &TextureInfo| -> Result<(Segment, u64, u64)> {
+        let (seg, at) = r.resolve(info.data_ptr)?;
+        Ok((seg, at, at + info.data_bytes.max(1)))
+    };
+    let (seg, start, end) = span(&target.info)?;
+    for other in found.iter().filter(|o| o.tex_addr != target.tex_addr && o.info.data_ptr != 0) {
+        let (s, a, b) = span(&other.info)?;
+        if s == seg && a < end && start < b {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The size a texture can be rewritten at in place, as `(width, height, mips)`.
+///
+/// Usually its own size. A legacy texture whose mip layout doesn't quarter evenly (2056, 4000
+/// or 6000 px templates: a level stops being a whole number of 4x4 blocks) can't be rewritten
+/// at its own size, but a smaller texture whose every level is exact fits in the same pixel
+/// data, so only the size, stride and mip-count fields change. This keeps both sides within 90%
+/// of the original with as many mip levels as possible (at least 3); failing that, the largest
+/// size with at least 8 levels (or the texture's own count, if lower). `None` when nothing fits.
+pub fn writable_size(info: &TextureInfo) -> Option<(u32, u32, u8)> {
+    let (w, h) = (info.width as u32, info.height as u32);
+    if w == 0 || h == 0 || info.mips == 0 {
+        return None;
+    }
+    if info.gen9_format.is_some() || legacy_layout_exact(info.format, w, h, info.stride as u32, info.mips) {
+        return Some((w, h, info.mips));
+    }
+    let bpp = info.format.bits_per_pixel()? as u32;
+    let block = if info.format.is_block_compressed() { 4 } else { 1 };
+    let wanted = info.mips.min(max_mips(w, h, info.format));
+    // (near the original size, rank, area, mips, width, height); the highest tuple wins.
+    let mut best: Option<(bool, u8, u64, u8, u32, u32)> = None;
+    for n in 1..=wanted {
+        let g = block << (n - 1);
+        let (nw, nh) = (w - w % g, h - h % g);
+        if nw == 0 || nh == 0 || (nw * bpp) % 8 != 0 || nw * bpp / 8 > u16::MAX as u32 {
+            continue;
+        }
+        let chain: u64 = (0..n).map(|l| level_bytes(info.format, (nw >> l) as usize, (nh >> l) as usize) as u64).sum();
+        if chain > info.data_bytes || !legacy_layout_exact(info.format, nw, nh, nw * bpp / 8, n) {
+            continue;
+        }
+        let area = nw as u64 * nh as u64;
+        let near = nw * 10 >= w * 9 && nh * 10 >= h * 9 && n >= wanted.min(3);
+        let key = if near {
+            (true, n, area, n, nw, nh)
+        } else if n >= wanted.min(8) {
+            (false, 0, area, n, nw, nh)
+        } else {
+            continue;
+        };
+        if best.is_none_or(|b| (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, _, n, nw, nh)| (nw, nh, n))
+}
+
 /// Replace one embedded texture's pixels inside a .yft (any drawable's embedded texture dictionary)
 /// or a .ytd, and return the whole new file (RSC7, recompressed, same version and page flags).
-/// `rgba` must be exactly the texture's own width x height; it is encoded in the texture's own
-/// format and mip count, so every byte length stays the same.
+/// `rgba` must be exactly the size [`writable_size`] gives (normally the texture's own width x
+/// height); it is encoded in the texture's own format, so no byte outside the old pixel data moves.
 ///
 /// `new_texture_name` / `new_fragment_name` rename the texture and the FragType name when `Some`.
 /// A rename that cannot be done in place (string storage too small, ambiguous string sharing,
@@ -197,20 +279,39 @@ pub fn replace_texture(
         .iter()
         .find(|l| l.info.name_or_empty().eq_ignore_ascii_case(texture_name))
         .ok_or_else(|| FormatError::new(format!("the file has no embedded texture called {texture_name:?}")))?;
-    let info = &target.info;
+    let original = &target.info;
     let fail = |why: String| FormatError::new(format!("texture {texture_name:?}: {why}"));
-    if (info.width as u32, info.height as u32) != (width, height) {
-        return Err(fail(format!(
-            "the new image is {width}x{height} but the texture is {}x{}; this file's texture size cannot change",
-            info.width, info.height
-        )));
-    }
-    if info.depth > 1 {
+    if original.depth > 1 {
         return Err(fail("volume textures are not supported".into()));
     }
-    if info.mips == 0 || info.data_ptr == 0 {
+    if original.mips == 0 || original.data_ptr == 0 {
         return Err(fail("it has no pixel data".into()));
     }
+    // The layout written is the texture's own, or for an unusual legacy layout the one
+    // `writable_size` picks: new width, height, stride and/or mip count in the same pixel data.
+    let own = (original.width as u32, original.height as u32, original.mips);
+    let resized_info;
+    let info = match writable_size(original) {
+        Some(plan @ (w, h, mips)) if plan != own => {
+            if (w, h) != (width, height) {
+                return Err(fail(format!("the new image is {width}x{height} but this texture can only be written at {w}x{h}")));
+            }
+            if shares_pixels(&res, &found, target)? {
+                return Err(fail("its pixel data is shared with another texture, so its layout cannot change".into()));
+            }
+            let bpp = original.format.bits_per_pixel().unwrap_or(0) as u32;
+            resized_info = TextureInfo { width: w as u16, height: h as u16, mips, stride: (w * bpp / 8) as u16, ..original.clone() };
+            &resized_info
+        }
+        _ if (own.0, own.1) != (width, height) => {
+            return Err(fail(format!(
+                "the new image is {width}x{height} but the texture is {}x{}; this file's texture size cannot change",
+                original.width, original.height
+            )));
+        }
+        _ => original,
+    };
+    let resized = !std::ptr::eq(info, original);
     let full = full_chain(width, height);
     if info.mips > full {
         return Err(fail(format!("it claims {} mip levels but {width}x{height} has at most {full}", info.mips)));
@@ -247,6 +348,20 @@ pub fn replace_texture(
         .copy_from_slice(&encoded);
 
     let mut touched: Vec<Range<usize>> = Vec::new();
+    if resized {
+        // Legacy Texture: width 0x50, height 0x52, (depth 0x54), stride 0x56, mip count 0x5D.
+        let (tseg, t) = res.reader().resolve(target.tex_addr)?;
+        let t = t as usize;
+        if tseg != Segment::System || t + 0x5E > system.len() {
+            return Err(fail("its header is not where a legacy texture's header should be".into()));
+        }
+        system[t + 0x50..t + 0x52].copy_from_slice(&info.width.to_le_bytes());
+        system[t + 0x52..t + 0x54].copy_from_slice(&info.height.to_le_bytes());
+        system[t + 0x56..t + 0x58].copy_from_slice(&info.stride.to_le_bytes());
+        system[t + 0x5D] = info.mips;
+        touched.push(t + 0x50..t + 0x58);
+        touched.push(t + 0x5D..t + 0x5E);
+    }
     if let Some(new) = new_texture_name.filter(|n| *n != info.name_or_empty()) {
         rename_texture(&res, &found, target, new, &mut system, &mut touched)?;
     }
@@ -262,7 +377,8 @@ pub fn replace_texture(
     let packed = enc.write_all(&system).and_then(|_| enc.write_all(&graphics)).and_then(|_| enc.finish());
     let out = packed.map_err(|e| FormatError::new(format!("compression failed: {e}")))?;
 
-    let check = Check { original: file, before: &res, found: &found, old_name: info.name_or_empty(), new_name: new_texture_name, new_frag: new_fragment_name, levels };
+    let new_size = resized.then(|| (info.width, info.height, info.mips, encoded.len() as u64));
+    let check = Check { original: file, before: &res, found: &found, old_name: info.name_or_empty(), new_name: new_texture_name, new_frag: new_fragment_name, levels, new_size };
     check
         .run(&out, rgba, (seg, pixels), &touched)
         .map_err(|e| FormatError::new(format!("self-check failed, nothing was written: {e}")))?;
@@ -420,6 +536,8 @@ struct Check<'a> {
     new_frag: Option<&'a str>,
     /// Mip levels that were written.
     levels: u8,
+    /// `(width, height, mips, data bytes)` when the texture was shrunk to [`writable_size`].
+    new_size: Option<(u16, u16, u8, u64)>,
 }
 
 /// First index where `a` and `b` differ outside `allowed` (0 if their lengths differ).
@@ -509,6 +627,19 @@ impl Check<'_> {
         }
         if let (Some(n), Some(o)) = (self.new_frag, &old_frag) {
             rename_in_json(&mut b, n, o);
+        }
+        if let Some((w, h, mips, bytes)) = self.new_size {
+            // The only expected stats change: the shrunk texture's size fields.
+            for key in ["textures", "embedded_textures"] {
+                if let Some(Value::Array(list)) = a.get_mut(key) {
+                    for t in list.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(self.old_name))) {
+                        t["width"] = w.into();
+                        t["height"] = h.into();
+                        t["mips"] = mips.into();
+                        t["data_bytes"] = bytes.into();
+                    }
+                }
+            }
         }
         sort_textures(&mut a);
         sort_textures(&mut b);
@@ -691,6 +822,50 @@ mod tests {
         let after = Resource::from_bytes(&out, GraphicsMode::Load).unwrap();
         assert_eq!(after.system[0x700..0x704], joaat("tiny").to_le_bytes());
         assert_eq!(yft_textures(&after).unwrap()[0].name_or_empty(), "newt");
+    }
+
+    /// Old pixel bytes of a legacy chain as the file would size it (stride*height quartered).
+    fn legacy_region(w: usize, h: usize, mips: u8) -> Vec<u8> {
+        let n: usize = (0..mips).map(|l| w * h >> (2 * l)).sum();
+        (0..n).map(|i| (i * 7) as u8).collect()
+    }
+
+    #[test]
+    fn unusual_legacy_layouts_are_written_at_the_planned_size() {
+        // 24 px DXT5: level 2 would be 1.5 blocks wide, so it is written at 16 px.
+        let file = tiny_ytd(24, 24, TextureFormat::Dxt5, 3, &legacy_region(24, 24, 3));
+        let info = yft_textures(&Resource::from_bytes(&file, GraphicsMode::Load).unwrap()).unwrap()[0].clone();
+        assert_eq!(writable_size(&info), Some((16, 16, 3)));
+        let err = replace_texture(&file, "tiny", &test_image(24, 24), 24, 24, None, None).unwrap_err().0;
+        assert!(err.contains("can only be written at 16x16"), "{err}");
+        let out = replace_texture(&file, "tiny", &test_image(16, 16), 16, 16, None, None).unwrap();
+        let res = Resource::from_bytes(&out, GraphicsMode::Load).unwrap();
+        let t = &yft_textures(&res).unwrap()[0];
+        assert_eq!((t.width, t.height, t.stride, t.mips), (16, 16, 16, 3));
+        assert_eq!(decode_rgba(&res, t, 2).unwrap().0, 4);
+
+        // 80x16 DXT5 with 5 mips: same size, but only 3 levels are exact, so the mip count drops.
+        let file = tiny_ytd(80, 16, TextureFormat::Dxt5, 5, &legacy_region(80, 16, 5));
+        let out = replace_texture(&file, "tiny", &test_image(80, 16), 80, 16, None, None).unwrap();
+        let t = yft_textures(&Resource::from_bytes(&out, GraphicsMode::Load).unwrap()).unwrap()[0].clone();
+        assert_eq!((t.width, t.height, t.stride, t.mips), (80, 16, 80, 3));
+    }
+
+    #[test]
+    fn a_layout_change_is_refused_when_another_texture_shares_the_pixels() {
+        let file = tiny_ytd(24, 24, TextureFormat::Dxt5, 3, &legacy_region(24, 24, 3));
+        let mut res = Resource::from_bytes(&file, GraphicsMode::Load).unwrap();
+        // A second texture header ("twin") pointing at the same pixel data.
+        let sys = &mut res.system;
+        sys[0x38..0x3C].copy_from_slice(&[2, 0, 2, 0]);
+        sys[0x108..0x110].copy_from_slice(&0x5000_0300u64.to_le_bytes());
+        let header: Vec<u8> = sys[0x200..0x290].to_vec();
+        sys[0x300..0x390].copy_from_slice(&header);
+        sys[0x328..0x330].copy_from_slice(&0x5000_0410u64.to_le_bytes());
+        sys[0x410..0x415].copy_from_slice(b"twin\0");
+        let file = build_rsc7(13, &res.system, res.graphics.as_deref().unwrap());
+        let err = replace_texture(&file, "tiny", &test_image(16, 16), 16, 16, None, None).unwrap_err().0;
+        assert!(err.contains("shared with another texture"), "{err}");
     }
 
     #[test]

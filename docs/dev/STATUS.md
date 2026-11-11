@@ -29,6 +29,10 @@ for the Liveries page's behaviour.
 - Reader: 0 mismatches vs CodeWalker on 29,039 files. Fuzz: 120k mutated metas/manifests/labels, no panics/hangs.
 - Livery: 3,171 of 3,219 unlocked livery files patched, all open in CodeWalker with identical structure;
   328 full jobs (both modes, dds on/off); 48 safe refusals (16 no texture, 32 odd layouts 2056/4000/6000 px).
+- Odd legacy mip layouts (2056/4000/6000 px and a few small parts): written at `formats::writable_size`
+  (largest exact chain inside the old pixel data; only width/height/stride/mip count change in the
+  Texture struct). `livery_odd_sizes` example: 38 of 38 such textures on the real server rewritten and
+  re-exported by CodeWalker (`oracle.exe --dds`) byte-identical; `livery_e2e` passes on 4000 and 6000 px cars.
 - Packs: 200 random sets; 122 built + rescanned clean, 78 correctly refused (real conflicts).
 - GUI: 27 headless kittest tests; 10 GUI bugs fixed.
 
@@ -45,6 +49,5 @@ for the Liveries page's behaviour.
 1. Act on the review of `2f8354d..HEAD` (if any findings remain open; see git log).
 2. In-game test on the user's FiveM server (ask before launching anything): a made livery, a merged pack, a sound fix.
 3. Offer to squash git history before making the repo public (force push; ask first); then a GitHub Release with the exe.
-4. Known gaps: liveries with 2056/4000/6000 px textures are refused (needs a full .yft rewriter);
-   legacy sub-4x4 mip tails keep old bytes; kit IDs > 65535 flagged as errors (not verified in game);
+4. Known gaps: legacy sub-4x4 mip tails keep old bytes; kit IDs > 65535 flagged as errors (not verified in game);
    clippy isn't installed for the gnu toolchain; `theme::toggle` has no accessible name.

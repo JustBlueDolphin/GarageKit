@@ -23,7 +23,7 @@ use serde::Serialize;
 pub use drawable::{DrawableInfo, GeometryInfo, LodInfo, LodLevel, ModelInfo};
 pub use frag::{FragmentInfo, PhysicsLodInfo};
 pub use encode::{dds_file, encode_texture};
-pub use patch::{replace_texture, yft_textures};
+pub use patch::{replace_texture, writable_size, yft_textures};
 pub use pixels::{decode_rgba, pick_mip};
 pub use rsc::{FormatError, GraphicsMode, HeaderPeek, PageFlags, Resource, RscHeader, is_escrow, peek_bytes, peek_header};
 pub use stats::{AssetStats, StatsStatus, normalize_path, read_stats, stats_from_bytes};

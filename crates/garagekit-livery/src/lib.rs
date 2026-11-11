@@ -277,26 +277,18 @@ fn texture_write_issue(t: &TextureInfo) -> Option<String> {
                 .into(),
         );
     }
-    if t.gen9_format.is_none() {
-        let levels = t.mips.min(formats::encode::max_mips(w, h, t.format));
-        let mut slot = u64::from(t.stride) * u64::from(t.height);
-        for mip in 0..t.mips {
-            let (w, h) = (u64::from((w >> mip).max(1)), u64::from((h >> mip).max(1)));
-            let bpp = u64::from(t.format.bits_per_pixel().unwrap());
-            let need = if t.format.is_block_compressed() {
-                w.div_ceil(4) * h.div_ceil(4) * bpp * 2
-            } else {
-                w * h * bpp / 8
-            };
-            if (mip < levels && slot != need) || (mip >= levels && slot > 16) {
-                return Some(format!(
-                    "This template's mip {mip} has an unusual layout ({slot} bytes available, {need} needed). It cannot be changed safely; choose another template."
-                ));
-            }
-            slot /= 4;
-        }
+    if formats::writable_size(t).is_none() {
+        return Some(format!(
+            "This template's {w}x{h} texture has an unusual mip layout and no smaller size fits in its place. It cannot be changed safely; choose another template."
+        ));
     }
     None
+}
+
+/// The size the livery texture is written at: the template's own, or for an unusual legacy
+/// layout (2056, 4000, 6000 px) the largest exact size that fits in its place.
+fn write_size(t: &TextureInfo) -> Result<(u32, u32, u8)> {
+    formats::writable_size(t).ok_or_else(|| Error("This template's texture cannot be changed safely; choose another template.".into()))
 }
 fn resolve(job: &Job) -> Result<Vec<Resolved>> {
     let ws = job.workspace;
@@ -598,11 +590,14 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
         );
         resource_ids.insert(r.file.res);
         let t = &r.texture;
-        let mut img = imaging::resize(
-            &imaging::load(&item.image_path)?,
-            t.width as u32,
-            t.height as u32,
-        );
+        let (width, height, mips) = write_size(t)?;
+        if (width, height, mips) != (t.width as u32, t.height as u32, t.mips) {
+            notes.push(format!(
+                "{}: the template's {}x{} texture ({} mipmaps) has an unusual mip layout, so the livery was made at {width}x{height} with {mips} mipmaps, which fits in its place.",
+                r.name, t.width, t.height, t.mips
+            ));
+        }
+        let mut img = imaging::resize(&imaging::load(&item.image_path)?, width, height);
         imaging::transparent_fill(&mut img);
         let source = ws.file_path(r.file);
         let bytes = fs::read(&source)?;
@@ -610,8 +605,8 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
             &bytes,
             t.name_or_empty(),
             img.as_raw(),
-            t.width as u32,
-            t.height as u32,
+            width,
+            height,
             Some(&r.name),
             Some(&r.name),
         ) {
@@ -621,8 +616,8 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
                     &bytes,
                     t.name_or_empty(),
                     img.as_raw(),
-                    t.width as u32,
-                    t.height as u32,
+                    width,
+                    height,
                     None,
                     None,
                 )?;
@@ -654,7 +649,7 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
             }
             dds.push((
                 format!("{}.dds", r.name),
-                artwork_dds(&img, t.format, t.mips)?,
+                artwork_dds(&img, t.format, mips)?,
             ));
         }
         entries.push((
@@ -872,7 +867,7 @@ mod tests {
         }
     }
     #[test]
-    fn unusual_real_world_mip_layout_is_refused_before_writes() {
+    fn unusual_real_world_mip_layout_is_written_at_the_largest_exact_size() {
         let mut t = TextureInfo {
             name: Some("gstecstasy1_livery1".into()),
             width: 6000,
@@ -886,7 +881,19 @@ mod tests {
             data_bytes: 48_000_000,
             data_ptr: 0x60000000,
         };
-        assert!(texture_write_issue(&t).unwrap().contains("mip 3"));
+        // 6000 px DXT5: level 3 would be 187.5 blocks wide, so it is written at 5632 px (8 exact levels).
+        assert!(texture_write_issue(&t).is_none());
+        assert_eq!(write_size(&t).unwrap(), (5632, 5632, 8));
+        // Real 2056 and 4000 px templates.
+        let sized = |w: u16, mips: u8| TextureInfo { width: w, height: w, stride: w, mips, data_bytes: w as u64 * w as u64 * 4 / 3, ..t.clone() };
+        assert_eq!(write_size(&sized(2056, 12)).unwrap(), (2048, 2048, 10));
+        assert_eq!(write_size(&sized(4000, 12)).unwrap(), (3840, 3840, 7));
+        // Non-square: both sides stay within 90% rather than squashing the short side.
+        let wide = TextureInfo { width: 460, height: 120, stride: 460, mips: 9, data_bytes: 460 * 120 * 4 / 3, ..t.clone() };
+        assert_eq!(write_size(&wide).unwrap(), (448, 112, 3));
+        // Nothing fits when the pixel data is too small even for the shrunk chain.
+        let starved = TextureInfo { data_bytes: 1024, ..t.clone() };
+        assert!(texture_write_issue(&starved).is_some());
         t.width = 2048;
         t.height = 2048;
         t.stride = 2048;

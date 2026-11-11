@@ -64,8 +64,10 @@ reader matches CodeWalker on 29,039 files, and the livery maker and pack manager
 re-scanning their output and opening it in CodeWalker. It has not been tested in game yet. Please
 open an issue if something looks wrong, with the message GarageKit showed you.
 
-Known limits: liveries can't yet be made from templates with unusual texture sizes (2056, 4000 or
-6000 px), and liveries are always made at the size and format of the car's own livery.
+Liveries are made at the size and format of the car's own livery. A few templates have unusual
+texture sizes (2056, 4000 or 6000 px) whose mipmaps don't line up; for those the livery is made a
+little smaller (2048, 3840 or 5632 px) so it fits exactly in the template's place, and GarageKit
+tells you when it does.
 
 ## For developers
 

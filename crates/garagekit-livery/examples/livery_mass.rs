@@ -53,8 +53,31 @@ fn issues(w: &Workspace, model: &str) -> BTreeSet<String> {
         .collect()
 }
 fn stats(b: &[u8]) -> serde_json::Value {
-    let mut v =
-        serde_json::to_value(formats::stats_from_bytes(String::new(), AssetKind::Yft, b)).unwrap();
+    strip_names(serde_json::to_value(formats::stats_from_bytes(String::new(), AssetKind::Yft, b)).unwrap())
+}
+/// The template's stats as the maker should leave them: the replaced texture at `writable_size`.
+fn written_stats(source: &[u8], texture: &str) -> serde_json::Value {
+    let mut v = serde_json::to_value(formats::stats_from_bytes(String::new(), AssetKind::Yft, source)).unwrap();
+    let res = Resource::from_bytes(source, GraphicsMode::Load).unwrap();
+    let infos = formats::yft_textures(&res).unwrap();
+    if let Some(t) = infos.iter().find(|t| t.name_or_empty().eq_ignore_ascii_case(texture))
+        && let Some((w, h, mips)) = formats::writable_size(t)
+        && (w, h) != (t.width as u32, t.height as u32)
+    {
+        let slot = w as u64 * t.format.bits_per_pixel().unwrap() as u64 / 8 * h as u64;
+        let bytes: u64 = (0..mips).map(|l| slot >> (2 * l)).sum();
+        for e in v["embedded_textures"].as_array_mut().into_iter().flatten() {
+            if e["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(texture)) {
+                e["width"] = w.into();
+                e["height"] = h.into();
+                e["mips"] = mips.into();
+                e["data_bytes"] = bytes.into();
+            }
+        }
+    }
+    strip_names(v)
+}
+fn strip_names(mut v: serde_json::Value) -> serde_json::Value {
     v.as_object_mut().unwrap().remove("name");
     if let Some(ts) = v["embedded_textures"].as_array_mut() {
         for t in ts {
@@ -375,7 +398,7 @@ fn main() {
                         }
                         let path = after.file_path(f);
                         let bytes = fs::read(&path).unwrap();
-                        if stats(&bytes) != stats(&source) {
+                        if stats(&bytes) != written_stats(&source, &job.template_texture) {
                             return Err(format!("model stats changed: {}", path.display()));
                         }
                         let a = Resource::from_bytes(&source, GraphicsMode::Load).unwrap();
@@ -388,8 +411,8 @@ fn main() {
                             if at.name_or_empty() == job.template_texture {
                                 let mut expected = imaging::resize(
                                     &imaging::load(&item.image_path).unwrap(),
-                                    at.width as u32,
-                                    at.height as u32,
+                                    bt.width as u32,
+                                    bt.height as u32,
                                 );
                                 for p in expected.pixels_mut() {
                                     match at.format {
