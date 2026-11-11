@@ -26,7 +26,7 @@ const OVERSIZE: u32 = 16 * 1024 * 1024;
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 600.0]),
+        viewport: egui::ViewportBuilder::default().with_title(concat!("GarageKit ", env!("CARGO_PKG_VERSION"))).with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("GarageKit", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -284,7 +284,7 @@ impl eframe::App for App {
                 // The page switcher needs the room on narrow windows.
                 let (wide, roomy) = (self.data.is_none() || ui.available_width() > 1150.0, ui.available_width() > 950.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("GarageKit").font(theme::semibold(20.0)).color(p.text));
+                    ui.label(RichText::new("GarageKit").font(theme::semibold(20.0)).color(p.text)).on_hover_text(concat!("Version ", env!("CARGO_PKG_VERSION")));
                     if wide {
                         ui.label(theme::muted("Every car on your server: health, models, textures, mods, packs and liveries."));
                     }

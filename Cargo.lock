@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "garagekit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "garagekit-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bcdec_rs",
  "flate2",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "garagekit-livery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bcdec_rs",
  "garagekit-core",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "garagekit-meta"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "garagekit-core",

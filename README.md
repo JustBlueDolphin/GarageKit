@@ -52,7 +52,8 @@ Or build it from source:
 1. Click **Open folder…** and pick your `resources` folder, a car pack or one car.
 2. Pick a car on the left. Its problems are at the top; the tabs show the model, textures, mod parts,
    files and (in Advanced mode) the meta XML. **⚠ Problems** shows only the cars that need fixing.
-3. **Packs** merges resources; **Liveries** is the livery maker. Both walk you through numbered steps.
+3. **Packs** merges resources and **Liveries** is the livery maker; both walk you through numbered
+   steps. **Conflicts** lists everything that clashes between resources across the whole server.
 
 GarageKit keeps a small cache in `%LOCALAPPDATA%\GarageKit\cache` so a folder opens faster the next
 time; delete it any time.

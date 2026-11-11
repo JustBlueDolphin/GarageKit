@@ -48,6 +48,6 @@ for the Liveries page's behaviour.
 ## Next steps (in order)
 1. Act on the review of `2f8354d..HEAD` (if any findings remain open; see git log).
 2. In-game test on the user's FiveM server (ask before launching anything): a made livery, a merged pack, a sound fix.
-3. Offer to squash git history before making the repo public (force push; ask first); then a GitHub Release with the exe.
+3. Done: history squashed, v0.1.0 and v0.1.1 released (pre-releases until the in-game test). CI (`.github/workflows/ci.yml`) tests and builds with MSVC on windows-latest.
 4. Known gaps: legacy sub-4x4 mip tails keep old bytes; kit IDs > 65535 flagged as errors (not verified in game);
    clippy isn't installed for the gnu toolchain; `theme::toggle` has no accessible name.

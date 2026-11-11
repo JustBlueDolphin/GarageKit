@@ -1,0 +1,27 @@
+name: Something looks wrong
+description: GarageKit showed a wrong result, an error, or crashed.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, and what GarageKit did instead of what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: The message GarageKit showed
+      description: Copy the text exactly, or attach a screenshot.
+  - type: input
+    id: car
+    attributes:
+      label: Which car or resource?
+      description: Its name, and where it comes from if it's public (a link is great). Please don't upload paid or escrowed files.
+  - type: input
+    id: version
+    attributes:
+      label: GarageKit version
+      description: The version from the zip you downloaded, for example v0.1.1.
+    validations:
+      required: true
