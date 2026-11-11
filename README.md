@@ -33,7 +33,7 @@ liveries are written to a new folder, never over your resources.
 
 ## Getting it
 
-**[Download the latest release](https://github.com/JustBlueDolphin/GarageKit/releases/latest)**: get
+**[Download it from Releases](https://github.com/JustBlueDolphin/GarageKit/releases)**: get
 `GarageKit-vX.Y.Z-windows.zip`, unzip it anywhere and run `GarageKit.exe`. There's nothing to install;
 it runs on Windows 10 and 11.
 
