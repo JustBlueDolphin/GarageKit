@@ -58,11 +58,17 @@ fn stats(b: &[u8]) -> serde_json::Value {
 /// The template's stats as the maker should leave them: the replaced texture at `writable_size`.
 fn written_stats(source: &[u8], texture: &str) -> serde_json::Value {
     let mut v = serde_json::to_value(formats::stats_from_bytes(String::new(), AssetKind::Yft, source)).unwrap();
+    expect_written_size(&mut v, source, texture);
+    strip_names(v)
+}
+/// Set the replaced texture's size fields in a stats/oracle line of the template to what the
+/// maker writes (`writable_size`); unchanged for ordinary templates.
+fn expect_written_size(v: &mut serde_json::Value, source: &[u8], texture: &str) {
     let res = Resource::from_bytes(source, GraphicsMode::Load).unwrap();
     let infos = formats::yft_textures(&res).unwrap();
     if let Some(t) = infos.iter().find(|t| t.name_or_empty().eq_ignore_ascii_case(texture))
         && let Some((w, h, mips)) = formats::writable_size(t)
-        && (w, h) != (t.width as u32, t.height as u32)
+        && (w, h, mips) != (t.width as u32, t.height as u32, t.mips)
     {
         let slot = w as u64 * t.format.bits_per_pixel().unwrap() as u64 / 8 * h as u64;
         let bytes: u64 = (0..mips).map(|l| slot >> (2 * l)).sum();
@@ -75,7 +81,6 @@ fn written_stats(source: &[u8], texture: &str) -> serde_json::Value {
             }
         }
     }
-    strip_names(v)
 }
 fn strip_names(mut v: serde_json::Value) -> serde_json::Value {
     v.as_object_mut().unwrap().remove("name");
@@ -465,7 +470,7 @@ fn main() {
                         let tp = oracle.join(format!("{stem}-template.yft"));
                         fs::write(&op, bytes).unwrap();
                         fs::write(&tp, &source).unwrap();
-                        pairs.push((op, tp));
+                        pairs.push((op, tp, job.template_texture.clone()));
                         generated += 1;
                     }
                     for p in &report.written {
@@ -485,18 +490,16 @@ fn main() {
                             assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 124);
                             assert_eq!(u32::from_le_bytes(bytes[76..80].try_into().unwrap()), 32);
                             let t = &job.car.liveries[ti].textures[0];
+                            let (tw, th, tm) = formats::writable_size(t).unwrap();
                             let u = |offset: usize| {
                                 u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
                             };
-                            assert_eq!(
-                                (u(16), u(12), u(28)),
-                                (t.width as u32, t.height as u32, t.mips as u32)
-                            );
+                            assert_eq!((u(16), u(12), u(28)), (tw, th, tm as u32));
                             let mut length = if &bytes[84..88] == b"DX10" { 148 } else { 128 };
-                            for mip in 0..t.mips {
+                            for mip in 0..tm {
                                 let (w, h) = (
-                                    (t.width as usize >> mip).max(1),
-                                    (t.height as usize >> mip).max(1),
+                                    (tw as usize >> mip).max(1),
+                                    (th as usize >> mip).max(1),
                                 );
                                 let bpp = if u(84) == 0 {
                                     u(88) as usize
@@ -600,10 +603,12 @@ fn main() {
         })
         .collect();
     let mut oracle_fail = 0;
-    for (p, t) in pairs {
+    for (p, t, texture) in pairs {
         let key = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
         let a = &lines[&key(&p)];
-        let b = &lines[&key(&t)];
+        let mut b = lines[&key(&t)].clone();
+        expect_written_size(&mut b, &fs::read(&t).unwrap(), &texture);
+        let b = &b;
         let normalize = |v: &serde_json::Value| {
             let mut v = v.clone();
             for k in ["path", "name"] {
@@ -623,4 +628,8 @@ fn main() {
     }
     writeln!(log,"SUMMARY selected={selected} eligible={eligible} jobs={jobs} generated={generated} negative_checks={rejected} failures={failures} oracle_failures={oracle_fail}").unwrap();
     eprintln!("report {}", logpath.display());
+    eprintln!("SUMMARY jobs={jobs} generated={generated} failures={failures} oracle_failures={oracle_fail}");
+    if failures > 0 || oracle_fail > 0 {
+        std::process::exit(1);
+    }
 }
