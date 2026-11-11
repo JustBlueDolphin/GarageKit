@@ -1,0 +1,96 @@
+# GarageKit
+
+Everything about the cars on your FiveM server, in one Windows app.
+
+Point GarageKit at your server's resources folder (or a car pack, or a single car) and it finds every
+car and tells you, in plain English, what's wrong, why, and what that means in game.
+
+## What it does
+
+- **Health check for every car.** Missing models, textures or handling; metas the fxmanifest never
+  loads (or doesn't package in `files {}`); mod kits and parts that don't exist; duplicate spawn
+  names; escrow-locked files.
+- **Server-wide conflicts.** Mod kit IDs, siren and light setting IDs, kit names, handling names,
+  stream files and mod parts that clash between resources, with every place each one comes from.
+- **Engine sounds.** Which sound each car really uses, including sound packs that link by name, and
+  sound names that don't exist on your server.
+- **Models and textures.** Detail levels, vertices and triangles, breakable parts (fragment count),
+  bones, glass, lights, and every texture with a thumbnail, size, format, mipmaps and memory use.
+  Oversized assets are flagged.
+- **Pack manager.** Merge several car resources into one, so your server starts fewer resources,
+  with conflict checks before anything is written.
+- **Livery maker.** Pick a car, drop in your artwork (PNG, PSD, TGA, JPG, BMP, TIFF or DDS) and get
+  livery `.yft` files, the `carcols.meta` entries and the mod shop names, in a new folder or straight
+  into the resource.
+- **Beginner friendly, with an Advanced mode** for raw meta XML, handling values, file versions and
+  memory segments. Dark and light themes.
+
+## Your files are safe
+
+GarageKit only reads your files unless you press a button that writes. Writing into a resource
+backs up every file it changes first and rolls back if anything fails. Packs and "new folder"
+liveries are written to a new folder, never over your resources.
+
+## Getting it
+
+**[Download the latest release](https://github.com/JustBlueDolphin/GarageKit/releases/latest)**: get
+`GarageKit-vX.Y.Z-windows.zip`, unzip it anywhere and run `GarageKit.exe`. There's nothing to install;
+it runs on Windows 10 and 11.
+
+The program isn't code-signed, so Windows may say "Windows protected your PC" the first time. Click
+**More info**, then **Run anyway**.
+
+Or build it from source:
+
+1. Install Rust from https://rustup.rs (on Windows, the default MSVC setup is fine).
+2. `git clone https://github.com/JustBlueDolphin/GarageKit` and `cd GarageKit`
+3. `cargo build --release -p garagekit`
+4. Run `target\release\garagekit.exe`.
+
+## Using it
+
+1. Click **Open folder…** and pick your `resources` folder, a car pack or one car.
+2. Pick a car on the left. Its problems are at the top; the tabs show the model, textures, mod parts,
+   files and (in Advanced mode) the meta XML. **⚠ Problems** shows only the cars that need fixing.
+3. **Packs** merges resources; **Liveries** is the livery maker. Both walk you through numbered steps.
+
+GarageKit keeps a small cache in `%LOCALAPPDATA%\GarageKit\cache` so a folder opens faster the next
+time; delete it any time.
+
+## Status
+
+Early and in active development. It's tested against a real 325-resource server: the `.yft`/`.ytd`
+reader matches CodeWalker on 29,039 files, and the livery maker and pack manager are verified by
+re-scanning their output and opening it in CodeWalker. It has not been tested in game yet. Please
+open an issue if something looks wrong, with the message GarageKit showed you.
+
+Known limits: liveries can't yet be made from templates with unusual texture sizes (2056, 4000 or
+6000 px), and liveries are always made at the size and format of the car's own livery.
+
+## For developers
+
+A Cargo workspace:
+
+| Crate | What it is |
+|---|---|
+| `garagekit-core` | Native `.yft`/`.ytd` (RSC7) reader, texture decode/encode, in-place texture writer |
+| `garagekit-meta` | Resource scanner, fxmanifest and meta parsers, health checks, conflicts, engine sounds, pack manager, cache |
+| `garagekit-livery` | The livery engine |
+| `garagekit` | The app (egui) |
+
+`cargo test --workspace` runs everything that doesn't need game files. Tests and examples that use
+real data are skipped unless you point them at it:
+
+- `GARAGEKIT_TEST_SERVER`: a FiveM resources folder (only ever read)
+- `GARAGEKIT_TEST_LIVERY_CAR`: one car resource that has YFT liveries
+- `GARAGEKIT_CODEWALKER_ORACLE`: a CodeWalker-based checker used by the mass tests
+
+Developer notes are in [docs/dev](docs/dev).
+
+## License and credits
+
+MIT, see [LICENSE](LICENSE). The game file layouts come from [CodeWalker](https://github.com/dexyfex/CodeWalker)
+by dexyfex; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Not affiliated with Rockstar Games
+or Cfx.re.
+
+Made with AI.

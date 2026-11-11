@@ -1,0 +1,4 @@
+when	what	why	evidence	result
+2026-11-10	Language: Rust, GUI egui/eframe 0.37, one exe (GUI + CLI)	User leaned Rust; egui is pure Rust, single static exe, no webview/runtime to install	hello-world built and opened a window (title=GarageKit)	kept
+2026-11-10	Toolchain: x86_64-pc-windows-gnu + WinLibs MinGW (no admin)	No Visual Studio on PC; gnu self-contained dlltool lacks as.exe	windows-* crates failed with dlltool CreateProcess; built after WinLibs mingw64/bin on PATH	kept
+2026-11-10	Parse RSC7 .yft/.ytd natively in Rust, judged by a CodeWalker oracle	CodeWalker is C#; FiveM stream files are loose RSC7 so no RPF/AES keys needed; oracle gives exact expected numbers	stats-schema.md contract shared by both	kept: 29039 files (15504 ok, 13534 escrow, 1 empty), 0 mismatches vs oracle

@@ -1,0 +1,1395 @@
+//! Headless GUI tests: the real `App` runs inside an egui_kittest harness (no window, no input
+//! devices, no file dialogs). Folders are opened by calling `App::open`, images arrive as dropped
+//! files and output paths are typed into their fields. Never click "Open folder…", "Show",
+//! "Build pack…" or the 📂 buttons here: they open real dialogs or Explorer.
+
+use super::*;
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::{Harness, Node};
+use garagekit_livery::{Check, SaveAs};
+use std::fs;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// A real car resource with readable YFT liveries (`GARAGEKIT_TEST_LIVERY_CAR`), only ever copied
+/// from; the livery flows are skipped when it is not set.
+fn livery_source() -> PathBuf {
+    std::env::var_os("GARAGEKIT_TEST_LIVERY_CAR").map(PathBuf::from).unwrap_or_default()
+}
+/// A real FiveM resources folder (`GARAGEKIT_TEST_SERVER`) for the ignored smoke test.
+fn real_addons() -> PathBuf {
+    std::env::var_os("GARAGEKIT_TEST_SERVER").map(PathBuf::from).unwrap_or_default()
+}
+
+type H = Harness<'static, App>;
+
+/// The palette is a process-wide switch (theme::pal), so GUI tests take turns.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------- fixtures ----------
+
+const MANIFEST: &str = "fx_version 'cerulean'\ngame 'gta5'\n\nfiles {\n  'vehicles.meta',\n  'handling.meta',\n  'carcols.meta',\n  'carvariations.meta',\n}\n\ndata_file 'HANDLING_FILE' 'handling.meta'\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\ndata_file 'CARCOLS_FILE' 'carcols.meta'\ndata_file 'VEHICLE_VARIATION_FILE' 'carvariations.meta'\nclient_script 'vehicle_names.lua'\n";
+
+fn vehicles_meta(model: &str, handling: &str, game: &str, make: &str) -> String {
+    format!(
+        "<CVehicleModelInfo__InitDataList><InitDatas><Item><modelName>{model}</modelName><txdName>{model}</txdName><handlingId>{handling}</handlingId><gameName>{game}</gameName><vehicleMakeName>{make}</vehicleMakeName><audioNameHash>ADDER</audioNameHash><layout>LAYOUT_STANDARD</layout><vehicleClass>VC_SPORT</vehicleClass><type>VEHICLE_TYPE_CAR</type><flags>FLAG_SPORTS FLAG_RICH_CAR</flags></Item></InitDatas></CVehicleModelInfo__InitDataList>"
+    )
+}
+
+fn handling_meta(name: &str) -> String {
+    format!("<CHandlingDataMgr><HandlingData><Item type=\"CHandlingData\"><handlingName>{name}</handlingName><fMass value=\"1400.0\" /></Item></HandlingData></CHandlingDataMgr>")
+}
+
+fn variations_meta(model: &str, kit: &str) -> String {
+    format!("<CVehicleModelInfoVariation><variationData><Item><modelName>{model}</modelName><kits><Item>{kit}</Item></kits></Item></variationData></CVehicleModelInfoVariation>")
+}
+
+fn carcols_meta(kit: &str, id: u32, mods: &[(&str, &str, &str)]) -> String {
+    let items: String = mods
+        .iter()
+        .map(|(m, t, label)| format!("<Item><modelName>{m}</modelName><modShopLabel>{label}</modShopLabel><type>{t}</type><bone>chassis</bone></Item>"))
+        .collect();
+    format!("<CVehicleModelInfoVarGlobal><Kits><Item><kitName>{kit}</kitName><id value=\"{id}\" /><kitType>MKT_SPECIAL</kitType><visibleMods>{items}</visibleMods></Item></Kits></CVehicleModelInfoVarGlobal>")
+}
+
+fn write(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) {
+    fs::create_dir_all(dst).unwrap();
+    for e in fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        if skip.contains(&name.as_str()) {
+            continue;
+        }
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dst.join(&name), skip);
+        } else {
+            fs::copy(e.path(), dst.join(&name)).unwrap();
+        }
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    /// Scratch space outside the scanned folder (images, outputs).
+    work: PathBuf,
+    /// The real livery resource was copied in.
+    liveries: bool,
+}
+
+/// A small server folder:
+/// - `[cars]/alpha`  : a normal car (Alpha Sprint, alpha1) with handling, a mod kit and a real .ytd
+/// - `[other]/alpha` : a second copy of the same resource in another category (duplicate rows)
+/// - `[cars]/locked` : escrowed model files and a .fxap
+/// - `[cars]/broken` : unknown handling id, missing kit, malformed carcols.meta, unreadable .yft
+/// - `[cars]/missing`: a car with no stream files at all
+/// - `[cars]/livcar` : the real livery resource from D: (if D: is there)
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let source = &livery_source();
+    let liveries = source.is_dir();
+
+    for cat in ["[cars]", "[other]"] {
+        let r = root.join(cat).join("alpha");
+        write(&r.join("fxmanifest.lua"), MANIFEST);
+        write(&r.join("vehicles.meta"), vehicles_meta("alpha1", "ALPHA1", "alpha1g", "OBEY"));
+        write(&r.join("handling.meta"), handling_meta("ALPHA1"));
+        write(&r.join("carvariations.meta"), variations_meta("alpha1", "801_alpha1_modkit"));
+        write(
+            &r.join("carcols.meta"),
+            carcols_meta("801_alpha1_modkit", 801, &[("alpha1_spoiler", "VMT_SPOILER", "ALPHA1_SPL"), ("alpha1_bumf", "VMT_BUMPER_F", "ALPHA1_BUMF")]),
+        );
+        write(&r.join("vehicle_names.lua"), "AddTextEntry('alpha1g', 'Alpha Sprint')\nAddTextEntry('ALPHA1_SPL', 'Carbon Wing')\n");
+        write(&r.join("stream/alpha1.yft"), b"RSC7 this is not a real model");
+        write(&r.join("stream/alpha1_spoiler.yft"), b"RSC7 nor is this");
+        if liveries && cat == "[cars]" {
+            fs::copy(source.join("stream/gstbulgts1.ytd"), r.join("stream/alpha1.ytd")).unwrap();
+        } else {
+            write(&r.join("stream/alpha1.ytd"), b"RSC7 broken textures");
+        }
+    }
+
+    let r = root.join("[cars]/locked");
+    write(&r.join("fxmanifest.lua"), MANIFEST);
+    write(&r.join("vehicles.meta"), vehicles_meta("lockd", "LOCKD", "lockdg", "PEGASSI"));
+    write(&r.join("handling.meta"), handling_meta("LOCKD"));
+    write(&r.join("carvariations.meta"), variations_meta("lockd", "802_lockd_modkit"));
+    write(&r.join("carcols.meta"), carcols_meta("802_lockd_modkit", 802, &[("lockd_wing", "VMT_SPOILER", "Locked wing")]));
+    write(&r.join("vehicle_names.lua"), "AddTextEntry('lockdg', 'Locked Racer')\n");
+    write(&r.join(".fxap"), b"FXAP\x01\x02\x03\x04");
+    for f in ["lockd.yft", "lockd.ytd", "lockd_wing.yft"] {
+        write(&r.join("stream").join(f), b"FXAP\x00\x00\x00\x01 encrypted bytes");
+    }
+
+    let r = root.join("[cars]/broken");
+    write(&r.join("fxmanifest.lua"), MANIFEST);
+    write(&r.join("vehicles.meta"), vehicles_meta("brokn", "NOPE_NOT_HERE", "brokng", "BRAVADO"));
+    write(&r.join("handling.meta"), "<CHandlingDataMgr><HandlingData><Item type=\"CHandlingData\"><handlingName>OTHER</handlingName>");
+    write(&r.join("carvariations.meta"), variations_meta("brokn", "missing_kit"));
+    write(&r.join("carcols.meta"), "<CVehicleModelInfoVarGlobal><Kits><Item><kitName>oops</kitName><visibleMods><Item>");
+    write(&r.join("vehicle_names.lua"), "AddTextEntry('brokng', 'Broken Box')\n");
+    write(&r.join("stream/brokn.yft"), b"RSC7\x07\x00\x00\x00garbage");
+    write(&r.join("stream/brokn.ytd"), b"not even RSC7");
+
+    let r = root.join("[cars]/missing");
+    write(&r.join("fxmanifest.lua"), format!("{MANIFEST}data_file 'VEHICLE_LAYOUTS_FILE' 'vehiclelayouts.meta'\n"));
+    write(&r.join("vehicles.meta"), vehicles_meta("ghost", "GHOST", "ghostg", "DECLASSE"));
+    write(&r.join("vehicle_names.lua"), "AddTextEntry('ghostg', 'Ghost Rider')\n");
+
+    if liveries {
+        copy_tree(source, &root.join("[cars]/livcar"), &["sfx", "templates", "gstbulgts1_hi.yft"]);
+    } else {
+        eprintln!("note: GARAGEKIT_TEST_LIVERY_CAR is not set, livery flows are skipped");
+    }
+    Fixture { _dir: dir, root, work, liveries }
+}
+
+/// A plain PNG to use as livery art.
+fn png(dir: &Path, name: &str, rgba: [u8; 4]) -> PathBuf {
+    let p = dir.join(name);
+    image::RgbaImage::from_pixel(64, 48, image::Rgba(rgba)).save(&p).unwrap();
+    p
+}
+
+// ---------- harness helpers ----------
+
+fn harness(size: [f32; 2]) -> H {
+    Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_max_steps(50)
+        // eframe adds this provider in the real app (its `system_fonts` feature); emoji such as ☀ come from it.
+        .with_context_setup(|ctx| ctx.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new())))
+        .build_eframe(|cc| App::new(cc))
+}
+
+fn open(h: &mut H, folder: &Path) {
+    let ctx = h.ctx.clone();
+    h.state_mut().open(folder.to_path_buf(), &ctx);
+}
+
+/// Steps frames until `done` holds (background work lands between frames).
+#[track_caller]
+fn wait(h: &mut H, what: &str, done: impl Fn(&App) -> bool) {
+    let t = Instant::now();
+    loop {
+        h.step();
+        if done(h.state()) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(180), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(h);
+}
+
+/// A few frames so grids finish their sizing pass and queued clicks are handled.
+fn settle(h: &mut H) {
+    h.run_steps(4);
+}
+
+fn loaded(h: &mut H, folder: &Path) {
+    open(h, folder);
+    wait(h, "the folder scan", |a| a.data.is_some());
+}
+
+fn ws(h: &H) -> &Workspace {
+    &h.state().data.as_ref().unwrap().ws
+}
+
+/// Text of every widget on screen: buttons carry it as their label, plain labels as their value.
+fn labels(h: &H) -> Vec<String> {
+    h.root().children_recursive().filter_map(|n| text_of(&n)).collect()
+}
+
+fn text_of(n: &Node) -> Option<String> {
+    let a = n.accesskit_node();
+    a.label().or_else(|| (a.role() != egui::accesskit::Role::TextRun).then(|| a.value()).flatten())
+}
+
+/// The widget showing exactly `text` (a button's label, or a label's / combo box's value).
+#[track_caller]
+fn find<'a>(h: &'a H, text: &'a str) -> Node<'a> {
+    // A tab button and a heading can share a text: prefer the control.
+    let labelled: Vec<Node<'a>> = h.query_all_by_label(text).collect();
+    if let Some(n) = labelled.iter().find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label).or(labelled.first()) {
+        return *n;
+    }
+    h.query_all_by(move |n| n.label().is_none() && n.role() != egui::accesskit::Role::TextRun && n.value().as_deref() == Some(text)).next().unwrap_or_else(|| panic!("nothing shows {text:?}"))
+}
+
+/// Scrolls `text` into view, then clicks it like a user would.
+#[track_caller]
+fn click(h: &mut H, text: &str) {
+    find(h, text).scroll_to_me();
+    h.run_steps(10);
+    find(h, text).click();
+    settle(h);
+}
+
+/// Focuses a field, selects what's in it and types over it.
+fn retype(h: &mut H, field: for<'a> fn(&'a H) -> Node<'a>, text: &str) {
+    field(h).scroll_to_me();
+    h.run_steps(10);
+    field(h).focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    field(h).type_text(text);
+    settle(h);
+}
+
+fn has(h: &H, text: &str) -> bool {
+    labels(h).iter().any(|l| l.contains(text))
+}
+
+#[track_caller]
+fn assert_has(h: &H, text: &str) {
+    assert!(has(h, text), "{text:?} isn't on screen. On screen:\n{:#?}", labels(h));
+}
+
+fn by_label_contains<'a>(h: &'a H, text: &'a str) -> Vec<Node<'a>> {
+    h.query_all_by_label_contains(text).collect()
+}
+
+fn find_car(h: &H, model: &str) -> usize {
+    ws(h).vehicles.iter().position(|v| v.model == model).unwrap_or_else(|| panic!("no car {model}"))
+}
+
+fn car_count_line(h: &H) -> String {
+    labels(h).into_iter().find(|l| l.ends_with(" cars") && l.contains(" of ")).expect("the \"n of m cars\" line")
+}
+
+/// The button's accessible node is disabled.
+fn disabled(h: &H, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().is_disabled()
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+/// Drops files on the window at `pos` for the next frame.
+fn drop_files(h: &mut H, pos: Option<egui::Pos2>, files: &[PathBuf]) {
+    if let Some(pos) = pos {
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+    }
+    for f in files {
+        h.input_mut().dropped_files.push(Arc::new(Dropped(f.clone())));
+    }
+}
+
+fn go_liveries(h: &mut H) {
+    click(h, "🎨 Liveries");
+    wait(h, "the livery car scan", |a| a.livery.cars.is_some());
+}
+
+/// Livery page with the fixture car picked and its first check done for `images`.
+fn livery_ready(h: &mut H, f: &Fixture, images: &[PathBuf]) {
+    loaded(h, &f.root);
+    go_liveries(h);
+    assert_eq!(h.state().livery.cars.as_ref().unwrap().len(), 1, "the fixture has one car with YFT liveries");
+    drop_files(h, None, images);
+    wait(h, "image thumbnails and the check", |a| {
+        let l = &a.livery;
+        l.rows.len() == images.len() && l.thumbs.len() >= images.len() && l.check.is_some() && l.checked_generation == l.generation && !l.check.as_ref().unwrap().items.is_empty()
+    });
+}
+
+fn snapshot(h: &mut H, name: &str) {
+    match h.render() {
+        Ok(img) => {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gui-snapshots");
+            fs::create_dir_all(&dir).unwrap();
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        Err(e) => eprintln!("note: no snapshot {name}: {e}"),
+    }
+}
+
+// ---------- startup, loading, reload ----------
+
+#[test]
+fn startup_without_folder_asks_for_one() {
+    let _s = serial();
+    let mut h = harness([1280.0, 800.0]);
+    h.run_steps(3);
+    assert!(h.state().folder.is_none() && h.state().data.is_none() && h.state().loading.is_none());
+    assert_has(&h, "Open a folder to start");
+    assert_has(&h, "📂  Open folder…");
+    assert!(h.state().dark, "dark is the default, nothing was read from app.ron");
+    assert!(!h.state().advanced);
+}
+
+#[test]
+fn loading_shows_spinner_then_the_cars() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    open(&mut h, &f.root);
+    h.step();
+    if h.state().data.is_none() {
+        assert_has(&h, "Reading every resource, meta and stream file…");
+    }
+    wait(&mut h, "the folder scan", |a| a.data.is_some());
+    let n = ws(&h).vehicles.len();
+    assert_eq!(n, 5 + f.liveries as usize, "alpha ×2, lockd, brokn, ghost (+ gstbulgts1)");
+    assert_eq!(car_count_line(&h), format!("{n} of {n} cars"));
+    assert_has(&h, "Alpha Sprint");
+    assert_has(&h, &f.root.display().to_string());
+}
+
+#[test]
+fn reload_resets_pack_and_livery_state() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let first = h.state().data.clone().unwrap();
+    {
+        let a = h.state_mut();
+        a.pack.selected.insert(0);
+        a.pack.name = "half_made".into();
+        a.selected = Some(1);
+        a.livery.out_dir = "C:/somewhere".into();
+        a.livery.new_folder = false;
+    }
+    settle(&mut h);
+    click(&mut h, "⟳ Reload");
+    assert!(h.state().data.is_none() && h.state().loading.is_some(), "reload starts a fresh scan");
+    assert!(h.state().pack.selected.is_empty() && h.state().pack.name == "my_car_pack");
+    assert!(h.state().livery.out_dir.is_empty() && h.state().livery.new_folder && h.state().livery.cars.is_none());
+    assert_eq!(h.state().selected, None);
+    wait(&mut h, "the rescan", |a| a.data.is_some());
+    assert!(!Arc::ptr_eq(&first, h.state().data.as_ref().unwrap()));
+    assert_eq!(ws(&h).vehicles.len(), first.ws.vehicles.len());
+}
+
+// ---------- car list ----------
+
+#[test]
+fn search_matches_name_spawn_make_and_resource() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let n = ws(&h).vehicles.len();
+    for (q, want) in [("alpha sprint", 2), ("LOCKD", 1), ("pegassi", 1), ("Bravado", 1), ("broken", 1), ("missing", 1), ("alpha", 2), ("zzz-nothing", 0), ("", n)] {
+        h.state_mut().search = q.into();
+        settle(&mut h);
+        assert_eq!(car_count_line(&h), format!("{want} of {n} cars"), "search {q:?}");
+    }
+    // And through the real text field.
+    h.state_mut().search.clear();
+    settle(&mut h);
+    let field = h.get_by(|n| n.placeholder().is_some_and(|p| p.starts_with("🔍 Search")));
+    field.focus();
+    field.type_text("ghost");
+    settle(&mut h);
+    assert_eq!(h.state().search, "ghost");
+    assert_eq!(car_count_line(&h), format!("1 of {n} cars"));
+    assert_has(&h, "Ghost Rider");
+    assert!(!has(&h, "Alpha Sprint"));
+}
+
+#[test]
+fn filters_count_problems_and_locked_cars() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let data = h.state().data.clone().unwrap();
+    let n = data.ws.vehicles.len();
+    let problems = (0..n).filter(|&i| worst(&data.issues[i]).is_some()).count();
+    let locked = data.ws.vehicles.iter().filter(|v| car_locked(&data.ws, v)).count();
+    assert_eq!(locked, 1, "only lockd has an escrowed model");
+    assert!(problems >= 3, "broken, missing and the duplicates have problems ({problems})");
+
+    click(&mut h, "⚠ Problems");
+    assert!(h.state().filter == Filter::Problems);
+    assert_eq!(car_count_line(&h), format!("{problems} of {n} cars"));
+    assert!(has(&h, "Broken Box") && has(&h, "Ghost Rider"));
+
+    click(&mut h, "🔒 Locked");
+    assert_eq!(car_count_line(&h), format!("1 of {n} cars"));
+    assert_has(&h, "🔒 Locked Racer");
+    assert!(!has(&h, "Ghost Rider"));
+
+    // Filter and search combine.
+    h.state_mut().search = "alpha".into();
+    settle(&mut h);
+    assert_eq!(car_count_line(&h), format!("0 of {n} cars"));
+    click(&mut h, "All");
+    assert_eq!(car_count_line(&h), format!("2 of {n} cars"));
+}
+
+/// Long folder paths make two-line rows wrap to three; the list still scrolls to its last car.
+#[test]
+fn car_list_scrolls_to_the_last_car_with_long_folders() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("[cars]/Gabz Vehicle shop data/ref/very long pack folder name");
+    for i in 0..40 {
+        let r = deep.join(format!("car_resource_{i:02}"));
+        write(&r.join("fxmanifest.lua"), MANIFEST);
+        write(&r.join("vehicles.meta"), vehicles_meta(&format!("car{i:02}"), "H", &format!("car{i:02}"), "OBEY"));
+    }
+    for size in [[800.0, 600.0], [1280.0, 800.0]] {
+    let mut h = harness(size);
+    loaded(&mut h, dir.path());
+    let n = ws(&h).vehicles.len();
+    assert_eq!(n, 40);
+    let last = ws(&h).vehicles.last().unwrap().model.clone();
+    let rows_rect = |h: &H| h.query_all_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.contains(" · [cars]/"))).map(|n| n.rect()).collect::<Vec<_>>();
+    let first = rows_rect(&h)[0];
+    for _ in 0..40 {
+        h.input_mut().events.push(egui::Event::PointerMoved(first.center()));
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    settle(&mut h);
+    let row = h.query_all_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.contains(&format!("\n{last} · ")))).next();
+    let row = row.unwrap_or_else(|| panic!("the last car {last} isn't laid out after scrolling to the end; rows: {:?}", labels(&h).iter().filter(|l| l.contains(" · [cars]/")).collect::<Vec<_>>()));
+    let r = row.rect();
+    assert!(r.bottom() <= size[1] - 12.0, "{size:?}: the last car's row {r:?} is cut off at the bottom of the list");
+    }
+}
+
+#[test]
+fn clicking_a_car_selects_it_and_duplicates_are_told_apart() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let rows: Vec<String> = by_label_contains(&h, "Alpha Sprint").iter().filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button).map(|n| n.accesskit_node().label().unwrap()).collect();
+    assert_eq!(rows.len(), 2, "both copies are listed: {rows:?}");
+    assert_ne!(rows[0], rows[1], "two copies of one resource must be distinguishable");
+    assert!(rows.iter().any(|r| r.contains("[cars]/alpha")) && rows.iter().any(|r| r.contains("[other]/alpha")), "{rows:?}");
+
+    let other = rows.iter().find(|r| r.contains("[other]/alpha")).unwrap().clone();
+    click(&mut h, &other);
+    let i = h.state().selected.expect("a car is selected");
+    let w = ws(&h);
+    assert_eq!(w.resources[w.vehicles[i].res].category, "[other]");
+    assert_has(&h, "SPAWN NAME");
+    assert_has(&h, "alpha1");
+    // Both copies are flagged as duplicates on the car page.
+    assert!(h.state().data.as_ref().unwrap().issues[i].iter().any(|i| i.level != Level::Info), "duplicate copy has a problem");
+
+    click(&mut h, "🏠 Overview");
+    assert_eq!(h.state().selected, None);
+    assert_has(&h, "Resources");
+}
+
+// ---------- car page ----------
+
+const TABS: [Tab; 6] = [Tab::Summary, Tab::Model, Tab::Textures, Tab::Mods, Tab::Files, Tab::Meta];
+
+/// Every tab of every car, in both modes, waiting for the background file reads.
+#[test]
+fn every_tab_renders_for_every_kind_of_car() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    h.state_mut().advanced = true;
+    let n = ws(&h).vehicles.len();
+    for i in 0..n {
+        h.state_mut().selected = Some(i);
+        for tab in TABS {
+            h.state_mut().tab = tab;
+            settle(&mut h);
+            wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+            assert!(h.state().tab == tab, "car {i} tab stayed");
+            assert!(!has(&h, "Reading…"), "car {i}: stats spinner gone");
+        }
+    }
+
+    let expect = |h: &mut H, model: &str, tab: Tab, text: &str| {
+        let i = find_car(h, model);
+        h.state_mut().selected = Some(i);
+        h.state_mut().tab = tab;
+        settle(h);
+        wait(h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+        assert!(has(h, text), "{model} {:?}: {text:?} missing. On screen:\n{:#?}", tab as u8, labels(h));
+    };
+    expect(&mut h, "lockd", Tab::Model, "encrypted with FiveM Asset Escrow");
+    expect(&mut h, "lockd", Tab::Summary, "Yes, model files can't be opened");
+    expect(&mut h, "lockd", Tab::Files, "🔒 locked");
+    expect(&mut h, "lockd", Tab::Mods, "🔒 locked");
+    expect(&mut h, "ghost", Tab::Model, "Not found.");
+    expect(&mut h, "ghost", Tab::Textures, "Not found.");
+    expect(&mut h, "ghost", Tab::Mods, "This car has no mod shop parts.");
+    expect(&mut h, "ghost", Tab::Files, "0 files");
+    expect(&mut h, "brokn", Tab::Model, "Can't read this file");
+    expect(&mut h, "brokn", Tab::Meta, "vehicles.meta, line");
+    expect(&mut h, "alpha1", Tab::Mods, "Carbon Wing");
+    expect(&mut h, "alpha1", Tab::Mods, "no file here");
+    expect(&mut h, "alpha1", Tab::Summary, "Obey");
+    expect(&mut h, "alpha1", Tab::Meta, "handling.meta, line");
+    expect(&mut h, "alpha1", Tab::Meta, "carcols.meta kit 801_alpha1_modkit");
+    if f.liveries {
+        expect(&mut h, "alpha1", Tab::Textures, "textures ·");
+        // Thumbnails were decoded and drawn for the real .ytd.
+        assert!(h.state().thumbs.values().any(|t| t.as_ref().is_some_and(|t| !t.is_empty())));
+        assert!(h.query_all_by_role(egui::accesskit::Role::Image).count() > 0, "thumbnail images in the texture table");
+        expect(&mut h, "gstbulgts1", Tab::Model, "Detail level");
+        expect(&mut h, "gstbulgts1", Tab::Mods, "White Stripes");
+    }
+}
+
+#[test]
+fn advanced_toggle_shows_and_hides_meta_xml() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    h.state_mut().selected = Some(find_car(&h, "alpha1"));
+    settle(&mut h);
+    assert!(!has(&h, "Meta XML"));
+    assert!(!has(&h, "txdName"));
+    click(&mut h, "Advanced");
+    assert!(h.state().advanced);
+    assert_has(&h, "Meta XML");
+    assert_has(&h, "txdName");
+    click(&mut h, "Meta XML");
+    assert!(h.state().tab == Tab::Meta);
+    assert_has(&h, "vehicles.meta, line");
+    click(&mut h, "Advanced");
+    assert!(!h.state().advanced);
+    assert!(h.state().tab == Tab::Summary, "hiding Meta XML falls back to Summary");
+    assert!(!has(&h, "Meta XML"));
+}
+
+#[test]
+fn health_card_matches_the_checks() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let data = h.state().data.clone().unwrap();
+    for (i, issues) in data.issues.iter().enumerate() {
+        h.state_mut().selected = Some(i);
+        settle(&mut h);
+        let errors = issues.iter().filter(|i| i.level == Level::Error).count();
+        let title = match (errors, issues.len()) {
+            (_, 0) => "Health".to_string(),
+            (0, n) => format!("Health · {n} note{}", if n == 1 { "" } else { "s" }),
+            (e, _) => format!("Health · {e} problem{} to fix", if e == 1 { "" } else { "s" }),
+        };
+        assert!(labels(&h).contains(&title), "car {i}: {title:?}");
+        for is in issues {
+            assert!(labels(&h).contains(&is.text), "car {i}: issue {:?} shown", is.text);
+        }
+        if issues.is_empty() {
+            assert_has(&h, "No problems found");
+        }
+    }
+    let ghost = find_car(&h, "ghost");
+    assert!(data.issues[ghost].iter().any(|i| i.level == Level::Error && i.text.contains("ghost.yft")));
+}
+
+// ---------- overview ----------
+
+#[test]
+fn overview_tiles_and_resource_table_match_the_workspace() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1600.0, 900.0]);
+    loaded(&mut h, &f.root);
+    let data = h.state().data.clone().unwrap();
+    let ws = &data.ws;
+    let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+    let l = labels(&h);
+    let tile = |what: &str| -> String {
+        let at = l.iter().position(|x| x == what).unwrap_or_else(|| panic!("tile {what:?}"));
+        l[at - 1].clone()
+    };
+    assert_eq!(tile("cars"), ws.vehicles.len().to_string());
+    assert_eq!(tile("resources"), ws.resources.len().to_string());
+    assert_eq!(tile("with locked files"), "1");
+    assert_eq!(tile("cars with errors"), count(Level::Error).to_string());
+    assert_eq!(tile("cars with warnings"), count(Level::Warning).to_string());
+
+    // Table: for each resource, its name is followed by its car count and size.
+    for (i, r) in ws.resources.iter().enumerate() {
+        let cars = ws.vehicles.iter().filter(|v| v.res == i).count().to_string();
+        let found = l.windows(3).any(|w| w[0] == r.name && w[1] == cars && w[2] == mb(r.total_bytes));
+        assert!(found, "row for {} ({cars} cars, {})", r.name, mb(r.total_bytes));
+    }
+    let locked = ws.resources.iter().find(|r| r.name == "locked").unwrap();
+    assert!(l.contains(&format!("🔒 {}", locked.escrowed_files().count())));
+}
+
+// ---------- pack page ----------
+
+fn checkbox<'a>(h: &'a H, starts: &'a str) -> Vec<Node<'a>> {
+    h.query_all_by(move |n| n.role() == egui::accesskit::Role::CheckBox && n.label().is_some_and(|l| l.starts_with(starts))).collect()
+}
+
+#[test]
+fn pack_select_check_and_build() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    assert!(h.state().packing);
+    assert_has(&h, "Pick the resources");
+    assert!(disabled(&h, "🔍 Check pack"), "nothing ticked yet");
+    assert!(disabled(&h, "▶  Build pack…"));
+
+    // The two alpha copies have distinguishable rows here too.
+    let alphas: Vec<String> = checkbox(&h, "alpha").iter().map(|n| n.accesskit_node().label().unwrap()).collect();
+    assert_eq!(alphas.len(), 2);
+    assert_ne!(alphas[0], alphas[1], "duplicate resources in the pack list: {alphas:?}");
+
+    for name in ["broken", "missing"] {
+        checkbox(&h, name)[0].click();
+        settle(&mut h);
+    }
+    assert_eq!(h.state().pack.selected.len(), 2);
+    assert_has(&h, "2 selected");
+
+    // Bad names block the check.
+    for bad in ["", "my pack", "pack!", "ünï"] {
+        h.state_mut().pack.name = bad.into();
+        settle(&mut h);
+        assert_has(&h, "Use only letters, numbers, - and _");
+        assert!(disabled(&h, "🔍 Check pack"), "name {bad:?}");
+    }
+    // Typed into the real field.
+    h.state_mut().pack.name = "first_name".into();
+    settle(&mut h);
+    click(&mut h, "🔍 Check pack");
+    assert!(h.state().pack.plan.is_some());
+    fn name_field(h: &H) -> Node<'_> {
+        let name = h.state().pack.name.clone();
+        h.get_by(move |n| n.role() == egui::accesskit::Role::TextInput && n.value().as_deref() == Some(name.as_str()))
+    }
+    retype(&mut h, name_field, "gk_test_pack");
+    assert_eq!(h.state().pack.name, "gk_test_pack");
+    assert!(h.state().pack.plan.is_none(), "renaming drops the old check");
+    assert!(!has(&h, "Use only letters"));
+
+    click(&mut h, "🔍 Check pack");
+    assert!(h.state().pack.plan.is_some());
+    assert_has(&h, "merged meta files");
+    assert!(!disabled(&h, "▶  Build pack…"));
+
+    // The button opens a folder dialog; drive the same build with a temp folder instead.
+    let ctx = h.ctx.clone();
+    let out = f.work.clone();
+    h.state_mut().pack.build_into(out.clone(), &ctx);
+    wait(&mut h, "the pack build", |a| a.pack.building.is_none());
+    match &h.state().pack.result {
+        Some(Ok(p)) => assert_eq!(p, &out.join("gk_test_pack")),
+        other => panic!("build failed: {other:?}"),
+    }
+    assert_has(&h, "✔ Pack written to");
+    assert_has(&h, "ensure gk_test_pack");
+    assert!(out.join("gk_test_pack/fxmanifest.lua").is_file());
+
+    // Changing the selection drops the plan and result.
+    checkbox(&h, "missing")[0].click();
+    settle(&mut h);
+    assert!(h.state().pack.plan.is_none() && h.state().pack.result.is_none());
+    assert!(disabled(&h, "🔍 Check pack"), "one resource isn't a pack");
+}
+
+#[test]
+fn pack_escrowed_resources_cannot_be_ticked() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    let locked = checkbox(&h, "🔒 locked");
+    assert_eq!(locked.len(), 1);
+    assert!(locked[0].accesskit_node().is_disabled());
+    locked[0].click();
+    settle(&mut h);
+    assert!(h.state().pack.selected.is_empty());
+    // Even forced into the selection, the plan refuses it.
+    let li = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
+    let bi = ws(&h).resources.iter().position(|r| r.name == "broken").unwrap();
+    h.state_mut().pack.selected.extend([li, bi]);
+    settle(&mut h);
+    click(&mut h, "🔍 Check pack");
+    let plan = h.state().pack.plan.as_ref().unwrap();
+    assert!(plan.issues.iter().any(|i| i.level == Level::Error), "an escrowed resource can't be merged: {:?}", plan.issues.iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert!(disabled(&h, "▶  Build pack…"), "a plan with errors can't be built");
+}
+
+#[test]
+fn pack_advanced_details_and_filter() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    h.state_mut().pack.search = "BROK".into();
+    settle(&mut h);
+    assert_eq!(h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count(), 1);
+    h.state_mut().pack.search.clear();
+    let (a, b) = (ws(&h).resources.iter().position(|r| r.name == "broken").unwrap(), ws(&h).resources.iter().position(|r| r.name == "missing").unwrap());
+    h.state_mut().pack.selected.extend([a, b]);
+    h.state_mut().advanced = true;
+    settle(&mut h);
+    click(&mut h, "🔍 Check pack");
+    assert_has(&h, "Generated fxmanifest.lua");
+    click(&mut h, "Generated fxmanifest.lua");
+    click(&mut h, "Files to copy");
+    assert!(has(&h, "fx_version"), "manifest text shown");
+}
+
+// ---------- liveries page ----------
+
+#[test]
+fn liveries_page_before_the_car_scan_finishes() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    // Pretend the scan is still running: it already started, no result yet.
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    h.state_mut().livery.cars = None;
+    if f.liveries {
+        let i = find_car(&h, "gstbulgts1");
+        h.state_mut().selected = Some(i);
+        settle(&mut h);
+        assert!(!has(&h, "🎨  Make liveries"), "no livery button before the scan is done");
+    }
+    click(&mut h, "🎨 Liveries");
+    assert!(h.state().livering);
+    assert_has(&h, "Finding the cars that have YFT liveries…");
+    // Dropping images here is ignored (nothing to attach them to) and doesn't panic.
+    let img = png(&f.work, "early.png", [1, 2, 3, 255]);
+    drop_files(&mut h, None, &[img]);
+    settle(&mut h);
+    assert!(h.state().livery.rows.is_empty());
+    click(&mut h, "📦 Packs");
+    click(&mut h, "🎨 Liveries");
+    assert_has(&h, "Finding the cars");
+}
+
+#[test]
+fn liveries_page_with_no_livery_cars() {
+    let _s = serial();
+    let f = fixture();
+    fs::remove_dir_all(f.root.join("[cars]/livcar")).ok();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    go_liveries(&mut h);
+    assert_has(&h, "None of the cars in this folder have YFT liveries");
+}
+
+#[test]
+fn liveries_car_template_and_texture_pickers() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let i = find_car(&h, "gstbulgts1");
+    h.state_mut().selected = Some(i);
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    // The car page offers the livery maker for this car.
+    click(&mut h, "🎨  Make liveries");
+    assert!(h.state().livering);
+    let car = h.state().livery.cars.as_ref().unwrap()[0].clone();
+    assert_eq!(car.liveries.len(), 3);
+    assert_has(&h, "Pick the car");
+    assert_has(&h, "Liveries on this car (3)");
+    assert_has(&h, "White Stripes");
+    assert!(!h.state().livery.texture.is_empty(), "a texture is picked by default");
+
+    // Template combo box.
+    let g = h.state().livery.generation;
+    click(&mut h, "bulgts_liv1");
+    click(&mut h, "bulgts_liv2  ·  Blue Stripes");
+    assert_eq!(h.state().livery.template, 1);
+    assert!(h.state().livery.generation > g);
+
+    // Texture combo box lists the template's textures.
+    let textures = &car.liveries[1].textures;
+    assert!(!textures.is_empty());
+    let shown = format!("{}  ({})", textures[0].name_or_empty(), livery_page::tex_line(&textures[0]));
+    click(&mut h, &shown);
+    let options = h.query_all_by(|n| n.role() == egui::accesskit::Role::Button || n.role() == egui::accesskit::Role::ListBoxOption).filter(|n| n.accesskit_node().label().is_some_and(|l| textures.iter().any(|t| l.starts_with(t.name_or_empty()) && l.contains("mips")))).count();
+    assert!(options >= textures.len(), "every texture is offered ({options})");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+
+    // Clicking a livery card picks it as the template.
+    click(&mut h, "Black Stripes");
+    assert_eq!(h.state().livery.template, 2);
+    assert_has(&h, "New liveries are built from bulgts_liv3.yft");
+    assert_has(&h, "Next free livery");
+}
+
+#[test]
+fn liveries_rows_status_edits_remove_and_clear() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    let a = png(&f.work, "red_flames.png", [220, 20, 20, 255]);
+    let b = png(&f.work, "blue-wave.png", [20, 20, 220, 255]);
+    livery_ready(&mut h, &f, &[a.clone(), b.clone()]);
+    let l = &h.state().livery;
+    assert_eq!(l.rows[0].shop_name, "red flames", "shop name from the file name");
+    assert_eq!(l.rows[1].shop_name, "blue wave");
+    assert!(matches!(l.rows[0].save_as, SaveAs::New { .. }));
+    assert!(l.check.as_ref().unwrap().is_ok(), "{:?}", l.check);
+    // Status column: next free numbers.
+    let names: Vec<String> = l.check.as_ref().unwrap().items.iter().map(|i| i.model_name.clone().unwrap()).collect();
+    assert_ne!(names[0], names[1]);
+    for n in &names {
+        assert_has(&h, &format!("✓ {n}"));
+    }
+    assert_has(&h, "64 × 48");
+    assert_has(&h, "red_flames.png");
+    for text in ["red_flames.png", "64 × 48"] {
+        let r = find(&h, text).rect();
+        assert!(r.height() < 30.0 && r.width() > 40.0, "{text:?} is laid out on one line, not wrapped letter by letter: {r:?}");
+    }
+    // The remove button is reachable, not hidden under the side panel.
+    let x = h.get_all_by_label("✖").next().unwrap().rect();
+    let side = find(&h, "Preview").rect();
+    assert!(x.right() <= side.left(), "✖ {x:?} runs under the side panel at {side:?}");
+
+    // Edit name, shop name, label through the fields.
+    let field = h.query_all_by(|n| n.placeholder().is_some_and(|p| p.ends_with("(next free)"))).next().unwrap();
+    field.focus();
+    field.type_text("my_liv_9");
+    settle(&mut h);
+    assert_eq!(h.state().livery.rows[0].new_name, "my_liv_9");
+    let label = h.query_all_by(|n| n.placeholder() == Some("auto")).next().unwrap();
+    label.focus();
+    label.type_text("MY_LABEL");
+    settle(&mut h);
+    wait(&mut h, "the re-check", |a| a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
+    let items = h.state().livery.items();
+    assert!(matches!(&items[0].save_as, SaveAs::New { model_name } if model_name == "my_liv_9"));
+    assert!(items.iter().any(|i| i.label.as_deref() == Some("MY_LABEL")));
+    wait(&mut h, "status for the typed name", |a| a.livery.check.as_ref().is_some_and(|c| c.items.first().and_then(|i| i.model_name.as_deref()) == Some("my_liv_9")));
+    assert_has(&h, "✓ my_liv_9");
+
+    // Save as → Replace through the row's combo box.
+    h.query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox && n.value().as_deref() == Some("a new livery")).next().unwrap().click();
+    settle(&mut h);
+    h.get_by_label_contains("Replace bulgts_liv2").click();
+    settle(&mut h);
+    assert!(matches!(h.state().livery.rows[0].save_as, SaveAs::Replace { existing_livery: 1 }));
+    assert_has(&h, "REPLACE");
+    assert_has(&h, "REPLACING");
+
+    // The re-check landing moves the rows; click only once it is in.
+    wait(&mut h, "the re-check", |a| a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
+    // Remove one row, then clear.
+    h.get_all_by_label("✖").next().unwrap().click();
+    settle(&mut h);
+    assert_eq!(h.state().livery.rows.len(), 1);
+    assert_eq!(h.state().livery.rows[0].path, b);
+    click(&mut h, "Clear");
+    assert!(h.state().livery.rows.is_empty());
+    assert_has(&h, "No images yet");
+    assert!(disabled(&h, "▶  Make liveries"));
+}
+
+#[test]
+fn liveries_unreadable_image_blocks_make() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    let good = png(&f.work, "good.png", [200, 200, 0, 255]);
+    livery_ready(&mut h, &f, &[good]);
+    h.state_mut().livery.out_dir = f.work.join("out").display().to_string();
+    h.state_mut().livery.dirty();
+    wait(&mut h, "check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
+    assert!(!disabled(&h, "▶  Make liveries"));
+
+    let bad = f.work.join("bad.png");
+    fs::write(&bad, b"not a png").unwrap();
+    drop_files(&mut h, None, &[bad]);
+    // Until the new check lands, Make must not act on the old result (frames that start with both rows).
+    h.step();
+    for _ in 0..6 {
+        let rows = h.state().livery.rows.len();
+        h.step();
+        let l = &h.state().livery;
+        if rows == 2 && !disabled(&h, "▶  Make liveries") {
+            assert_eq!(l.check.as_ref().map(|c| c.items.len()), Some(2), "Make is enabled from a check of the old row list");
+        }
+    }
+    wait(&mut h, "the re-check", |a| a.livery.check.as_ref().is_some_and(|c| c.items.len() == 2));
+    assert!(disabled(&h, "▶  Make liveries"));
+    assert_has(&h, "✖ ");
+}
+
+#[test]
+fn liveries_make_into_a_new_folder() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    let a = png(&f.work, "art_one.png", [220, 40, 80, 255]);
+    let b = png(&f.work, "art_two.png", [30, 200, 90, 255]);
+    livery_ready(&mut h, &f, &[a, b]);
+    assert!(disabled(&h, "▶  Make liveries"), "no output folder typed yet");
+
+    let out = f.work.join("export");
+    let field = h.get_by(|n| n.placeholder() == Some("Pick an empty or new folder"));
+    field.focus();
+    field.type_text(&out.display().to_string());
+    settle(&mut h);
+    wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
+    assert!(!disabled(&h, "▶  Make liveries"));
+    // The toggle's label flips it and counts as a change.
+    let g = h.state().livery.generation;
+    click(&mut h, "Also save the .dds textures");
+    assert!(!h.state().livery.save_dds);
+    assert!(h.state().livery.generation > g, "toggling .dds by its label re-checks the job");
+    click(&mut h, "Also save the .dds textures");
+    assert!(h.state().livery.save_dds);
+    wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
+
+    click(&mut h, "▶  Make liveries");
+    assert!(h.state().livery.running || h.state().livery.report.is_some());
+    wait(&mut h, "make", |a| !a.livery.running);
+    match &h.state().livery.report {
+        Some(Ok(r)) => {
+            assert!(!r.written.is_empty());
+            assert!(r.backups.is_empty(), "nothing in the resource is touched");
+            assert!(r.written.iter().all(|p| p.starts_with(&out)), "{:?}", r.written);
+        }
+        other => panic!("make failed: {other:?}"),
+    }
+    assert_has(&h, "✔ Done:");
+    assert_has(&h, "Reload the folder");
+    assert!(out.is_dir());
+    // A second run into the same folder is refused by the check.
+    h.state_mut().livery.dirty();
+    wait(&mut h, "the check", |a| a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation && !a.livery.check.as_ref().unwrap().is_ok());
+    assert_has(&h, "Choose a new output folder");
+    assert!(disabled(&h, "▶  Make liveries"));
+}
+
+#[test]
+fn liveries_make_into_the_resource() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    let a = png(&f.work, "into.png", [10, 120, 250, 255]);
+    livery_ready(&mut h, &f, &[a]);
+    click(&mut h, "Into resource");
+    assert!(!h.state().livery.new_folder);
+    assert_has(&h, "Writes straight into the car's resource");
+    wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
+    let before = fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap();
+    click(&mut h, "▶  Make liveries");
+    wait(&mut h, "make", |a| !a.livery.running);
+    let Some(Ok(r)) = &h.state().livery.report else { panic!("make failed: {:?}", h.state().livery.report) };
+    assert!(!r.backups.is_empty(), "changed files are backed up");
+    assert_ne!(fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap(), before, "the kit got the new livery");
+    assert_has(&h, "✔ Done:");
+    // Reload sees the new livery.
+    click(&mut h, "⟳ Reload");
+    wait(&mut h, "the rescan", |a| a.data.is_some());
+    go_liveries(&mut h);
+    assert_eq!(h.state().livery.cars.as_ref().unwrap()[0].liveries.len(), 4);
+}
+
+#[test]
+fn liveries_drop_onto_a_livery_replaces_it() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    loaded(&mut h, &f.root);
+    go_liveries(&mut h);
+    let card = h.get_by_label("Blue Stripes").rect().center();
+    let img = png(&f.work, "replacement.png", [90, 90, 90, 255]);
+    drop_files(&mut h, Some(card), &[img]);
+    settle(&mut h);
+    let rows: Vec<_> = h.state().livery.rows.iter().map(|r| r.save_as.clone()).collect();
+    assert_eq!(rows.len(), 1, "one dropped image is one row: {rows:?}");
+    assert!(matches!(rows[0], SaveAs::Replace { existing_livery: 1 }), "{rows:?}");
+
+    // Dropping elsewhere adds a new livery.
+    let other = png(&f.work, "elsewhere.png", [9, 9, 9, 255]);
+    drop_files(&mut h, Some(egui::pos2(700.0, 450.0)), &[other]);
+    settle(&mut h);
+    let rows: Vec<_> = h.state().livery.rows.iter().map(|r| r.save_as.clone()).collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(matches!(rows[1], SaveAs::New { .. }));
+    // Non-images are ignored.
+    drop_files(&mut h, None, &[f.root.join("[cars]/alpha/vehicles.meta")]);
+    settle(&mut h);
+    assert_eq!(h.state().livery.rows.len(), 2);
+}
+
+// ---------- themes and small windows ----------
+
+#[test]
+fn dark_light_switching() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    assert!(theme::pal().window == theme::DARK.window);
+    click(&mut h, "☀ Light");
+    assert!(!h.state().dark);
+    assert!(theme::pal().window == theme::LIGHT.window);
+    assert_eq!(h.ctx.theme(), egui::Theme::Light);
+    click(&mut h, "🌙 Dark");
+    assert!(h.state().dark);
+    assert_eq!(h.ctx.theme(), egui::Theme::Dark);
+    assert!(theme::pal().window == theme::DARK.window);
+}
+
+/// Each control in `needed` can be scrolled into view, has a usable size and lies inside the
+/// window; once all are scrolled to, the visible ones don't overlap; no text field is a sliver.
+#[track_caller]
+fn check_layout(h: &mut H, page: &str, needed: &[&str]) {
+    let screen = h.ctx.content_rect().expand(1.0);
+    for want in needed {
+        find(h, want).scroll_to_me();
+        h.run_steps(10);
+        let r = find(h, want).rect();
+        assert!(r.width() >= 16.0 && r.height() >= 12.0, "{page}: {want:?} is squashed to {r:?}");
+        assert!(screen.contains_rect(r), "{page}: {want:?} at {r:?} is outside the window {screen:?}");
+    }
+    let rects: Vec<(&str, egui::Rect)> = needed.iter().map(|w| (*w, find(h, w).rect())).filter(|(_, r)| screen.contains_rect(*r)).collect();
+    for (i, (a, ra)) in rects.iter().enumerate() {
+        for (b, rb) in &rects[i + 1..] {
+            assert!(ra.intersect(*rb).area() < 4.0 || !ra.intersects(*rb), "{page}: {a:?} {ra:?} overlaps {b:?} {rb:?}");
+        }
+    }
+    for n in h.query_all_by(|n| matches!(n.role(), egui::accesskit::Role::TextInput | egui::accesskit::Role::ComboBox)) {
+        let r = n.rect();
+        if screen.contains_rect(r) {
+            assert!(r.width() >= 40.0, "{page}: a field is only {:.0}px wide ({:?} {:?})", r.width(), n.accesskit_node().placeholder(), n.accesskit_node().value());
+        }
+    }
+}
+
+/// Pages at the minimum window size in both themes: no panic, and the controls a user needs are
+/// laid out with a real size inside the window.
+#[test]
+fn every_page_at_the_minimum_window_size() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([800.0, 600.0]);
+    loaded(&mut h, &f.root);
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    let check = check_layout;
+    for dark in [true, false] {
+        h.state_mut().dark = dark;
+        theme::use_dark(&h.ctx.clone(), dark);
+        let mode = if dark { "dark" } else { "light" };
+
+        h.state_mut().selected = None;
+        settle(&mut h);
+        snapshot(&mut h, &format!("small_overview_{mode}"));
+        check(&mut h, "overview", &["⟳ Reload", "🏠 Overview", "📦 Packs", "🎨 Liveries", "Advanced", "cars with errors", "cars with warnings"]);
+
+        for tab in TABS {
+            h.state_mut().advanced = true;
+            h.state_mut().selected = Some(find_car(&h, if f.liveries { "gstbulgts1" } else { "alpha1" }));
+            h.state_mut().tab = tab;
+            settle(&mut h);
+            wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+            check(&mut h, "car page", &["Summary", "Model", "Textures", "Files", "Meta XML"]);
+        }
+        snapshot(&mut h, &format!("small_car_{mode}"));
+
+        click(&mut h, "📦 Packs");
+        snapshot(&mut h, &format!("small_pack_{mode}"));
+        check(&mut h, "packs", &["🔍 Check pack", "▶  Build pack…", "Clear"]);
+
+        click(&mut h, "🎨 Liveries");
+        if f.liveries {
+            if h.state().livery.rows.is_empty() {
+                let img = png(&f.work, "small.png", [200, 10, 10, 255]);
+                drop_files(&mut h, None, &[img]);
+                wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some());
+            }
+            snapshot(&mut h, &format!("small_liveries_{mode}"));
+            check(&mut h, "liveries", &["▶  Make liveries", "+  Add images", "New folder", "Into resource"]);
+        }
+        h.state_mut().livering = false;
+        h.state_mut().packing = false;
+    }
+}
+
+#[test]
+fn snapshots_at_normal_size() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    h.run_steps(2);
+    snapshot(&mut h, "start");
+    loaded(&mut h, &f.root);
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    snapshot(&mut h, "overview");
+    h.state_mut().selected = Some(find_car(&h, if f.liveries { "alpha1" } else { "brokn" }));
+    h.state_mut().tab = Tab::Textures;
+    settle(&mut h);
+    wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+    snapshot(&mut h, "car_textures");
+    h.state_mut().selected = Some(find_car(&h, "lockd"));
+    h.state_mut().tab = Tab::Summary;
+    settle(&mut h);
+    snapshot(&mut h, "car_locked");
+    let (a, b) = (ws(&h).resources.iter().position(|r| r.name == "broken").unwrap(), ws(&h).resources.iter().position(|r| r.name == "missing").unwrap());
+    h.state_mut().pack.selected.extend([a, b]);
+    click(&mut h, "📦 Packs");
+    click(&mut h, "🔍 Check pack");
+    snapshot(&mut h, "pack");
+    if f.liveries {
+        click(&mut h, "🎨 Liveries");
+        let img = png(&f.work, "snap.png", [240, 80, 50, 255]);
+        drop_files(&mut h, None, &[img]);
+        wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
+        settle(&mut h);
+        snapshot(&mut h, "liveries");
+        click(&mut h, "☀ Light");
+        snapshot(&mut h, "liveries_light");
+        click(&mut h, "🌙 Dark");
+    }
+}
+
+// ---------- the real folder ----------
+
+/// Over a real server folder (`GARAGEKIT_TEST_SERVER`): every page, the filters,
+/// every car's Summary and Health, a sample of cars on every tab, and the livery scan.
+/// Ignored by default: it needs that folder and takes a while.
+/// Run: cargo test -p garagekit --release -- --ignored real_folder_smoke --nocapture
+#[test]
+#[ignore = "needs GARAGEKIT_TEST_SERVER (read-only) and takes minutes"]
+fn real_folder_smoke() {
+    let _s = serial();
+    let root = &real_addons();
+    assert!(root.is_dir(), "set GARAGEKIT_TEST_SERVER to a FiveM resources folder");
+    let mut h = harness([1280.0, 800.0]);
+    let t = Instant::now();
+    loaded(&mut h, root);
+    let n = ws(&h).vehicles.len();
+    eprintln!("scan: {} resources, {n} cars in {:.1?}", ws(&h).resources.len(), t.elapsed());
+    assert!(n > 500);
+    assert_eq!(car_count_line(&h), format!("{n} of {n} cars"));
+    for (filter, label) in [(Filter::Problems, "⚠ Problems"), (Filter::Locked, "🔒 Locked"), (Filter::All, "All")] {
+        click(&mut h, label);
+        assert!(h.state().filter == filter);
+        eprintln!("{label}: {}", car_count_line(&h));
+    }
+    snapshot(&mut h, "real_overview");
+    for i in 0..n {
+        h.state_mut().selected = Some(i);
+        h.state_mut().tab = Tab::Summary;
+        h.step();
+    }
+    h.state_mut().advanced = true;
+    let sample: Vec<usize> = (0..n).step_by((n / 40).max(1)).collect();
+    for &i in &sample {
+        h.state_mut().selected = Some(i);
+        for tab in TABS {
+            h.state_mut().tab = tab;
+            h.step();
+            wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+        }
+    }
+    snapshot(&mut h, "real_car");
+    click(&mut h, "📦 Packs");
+    snapshot(&mut h, "real_pack");
+    let t = Instant::now();
+    click(&mut h, "🎨 Liveries");
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    let cars = h.state().livery.cars.as_ref().unwrap().len();
+    eprintln!("livery cars: {cars} (scan finished {:.1?} after opening the page)", t.elapsed());
+    for c in 0..cars.min(30) {
+        h.state_mut().livery.car = c;
+        h.state_mut().livery.reset_car();
+        settle(&mut h);
+    }
+    snapshot(&mut h, "real_liveries");
+    eprintln!("total {:.1?}", t.elapsed());
+}
+
+/// Non-ASCII characters inside string literals of the GUI sources (skips comments).
+fn ui_symbols() -> std::collections::BTreeSet<char> {
+    let mut out = std::collections::BTreeSet::new();
+    for src in [include_str!("main.rs"), include_str!("pack_page.rs"), include_str!("livery_page.rs"), include_str!("theme.rs")] {
+        let (mut in_str, mut chars) = (false, src.chars().peekable());
+        while let Some(c) = chars.next() {
+            match (in_str, c) {
+                (false, '/') if chars.peek() == Some(&'/') => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                (false, '\'') => {
+                    // A char literal like '"' or '_'; lifetimes are skipped the same way.
+                    if chars.peek() == Some(&'\\') {
+                        chars.next();
+                    }
+                    chars.next();
+                }
+                (false, '"') => in_str = true,
+                (true, '\\') => {
+                    chars.next();
+                }
+                (true, '"') => in_str = false,
+                (true, c) if !c.is_ascii() => {
+                    out.insert(c);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Every symbol the GUI writes has a font on this machine (with the system fallback eframe adds),
+/// in both the body and the semibold button font. A missing one shows as a box in the app.
+#[test]
+fn every_ui_symbol_has_a_glyph() {
+    let _s = serial();
+    let symbols = ui_symbols();
+    assert!(symbols.contains(&'🔒') && symbols.contains(&'·'), "the scan finds the symbols: {symbols:?}");
+    let text: String = symbols.iter().collect();
+    for c in &symbols {
+        eprintln!("checking U+{:04X} {c}", *c as u32);
+    }
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            ctx.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+            theme::install(ctx);
+        })
+        .build_ui(move |ui| {
+            for c in text.chars() {
+                ui.label(c.to_string());
+                ui.label(RichText::new(c.to_string()).font(theme::semibold(14.0)));
+            }
+        });
+    h.run_steps(2);
+}
+
+// ---------- workers that die, engine sounds ----------
+
+#[test]
+fn a_crashed_folder_scan_shows_an_error_with_retry() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    let (tx, rx) = channel();
+    drop(tx);
+    h.state_mut().folder = Some(f.root.clone());
+    h.state_mut().loading = Some(rx);
+    settle(&mut h);
+    assert!(h.state().loading.is_none());
+    assert_has(&h, "Couldn't read this folder (internal error)");
+    click(&mut h, "⟳  Retry");
+    wait(&mut h, "the folder scan", |a| a.data.is_some());
+}
+
+#[test]
+fn a_crashed_pack_build_stops_the_spinner() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    let (tx, rx) = channel();
+    drop(tx);
+    h.state_mut().pack.building = Some(rx);
+    settle(&mut h);
+    assert!(h.state().pack.building.is_none());
+    assert!(matches!(&h.state().pack.result, Some(Err(e)) if e.contains("stopped unexpectedly")));
+    assert!(!has(&h, "Writing…"));
+}
+
+#[test]
+fn engine_sound_linked_by_name_is_shown_as_fine() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let car = dir.path().join("zed");
+    write(&car.join("fxmanifest.lua"), MANIFEST);
+    write(&car.join("vehicles.meta"), vehicles_meta("zed1", "ZED1", "zed1", "OBEY").replace("<audioNameHash>ADDER</audioNameHash>", "<audioNameHash />"));
+    write(&car.join("handling.meta"), handling_meta("ZED1"));
+    write(&car.join("stream/zed1.yft"), b"RSC7 x");
+    let snd = dir.path().join("zed_audio");
+    write(&snd.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nfiles { 'audio/sfx/dlc_zed/*.awc' }\ndata_file 'AUDIO_WAVEPACK' 'audio/sfx/dlc_zed'\n");
+    write(&snd.join("audio/sfx/dlc_zed/zed1.awc"), b"ADAT not a real wave bank");
+    write(&snd.join("audio/sfx/dlc_zed/zed1_npc.awc"), b"ADAT not a real wave bank");
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, dir.path());
+    wait(&mut h, "the sound scan", |a| a.data.as_ref().unwrap().sounds.get().is_some());
+    h.state_mut().selected = Some(find_car(&h, "zed1"));
+    settle(&mut h);
+    assert_has(&h, "zed1 (custom, from zed_audio, linked by name)");
+    assert!(!has(&h, "🔧 Use"), "nothing to fix: the game links it by name");
+}
+
+#[test]
+fn a_second_pack_build_keeps_its_spinner_until_it_finishes() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    // The first build's result is still on screen when the second one starts.
+    h.state_mut().pack.result = Some(Ok(f.work.join("first")));
+    let (tx, rx) = channel();
+    h.state_mut().pack.building = Some(rx);
+    settle(&mut h);
+    assert!(h.state().pack.building.is_some(), "still writing");
+    assert_has(&h, "Writing…");
+    tx.send(Ok(f.work.join("second"))).unwrap();
+    settle(&mut h);
+    assert!(h.state().pack.building.is_none());
+    assert!(matches!(&h.state().pack.result, Some(Ok(p)) if p.ends_with("second")));
+}
