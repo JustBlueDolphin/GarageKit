@@ -18,6 +18,14 @@ the format knowledge; if you are dexyfex and want this handled differently, plea
 The livery engine (`crates/garagekit-livery`) is a Rust port of YFT Livery Maker by the same
 author, under the same MIT licence.
 
+## Material Symbols
+
+The app's icons are Google's Material Symbols font, included in the program through the
+`egui_material_icons` crate (MIT). The font is under the Apache License 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+    Copyright 2022 Google LLC
+
 ## Rust crates
 
 GarageKit is built with crates from crates.io (among them eframe/egui, image, psd, texpresso,
