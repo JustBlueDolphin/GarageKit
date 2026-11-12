@@ -429,17 +429,25 @@ fn filters_count_problems_and_locked_cars() {
     loaded(&mut h, &f.root);
     let data = h.state().data.clone().unwrap();
     let n = data.ws.vehicles.len();
-    let problems = (0..n).filter(|&i| worst(&data.issues[i]).is_some()).count();
+    let errors = (0..n).filter(|&i| worst(&data.issues[i]) == Some(Level::Error)).count();
+    let warnings = (0..n).filter(|&i| worst(&data.issues[i]) == Some(Level::Warning)).count();
     let locked = data.ws.vehicles.iter().filter(|v| car_locked(&data.ws, v)).count();
     assert_eq!(locked, 1, "only lockd has an escrowed model");
-    assert!(problems >= 3, "broken, missing and the duplicates have problems ({problems})");
+    assert!(errors + warnings >= 3, "broken, missing and the duplicates have problems ({errors} + {warnings})");
+    assert!(errors > 0 && warnings > 0, "the fixture has both ({errors} errors, {warnings} warnings)");
 
-    click(&mut h, "Problems");
-    assert!(h.state().filter == Filter::Problems);
-    assert_eq!(car_count_line(&h), format!("{problems} of {n} cars"));
-    assert!(has(&h, "Broken Box") && has(&h, "Ghost Rider"));
+    let chip = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    click(&mut h, &chip(errors, "error", "errors"));
+    assert!(h.state().filter == Filter::Errors);
+    assert_eq!(car_count_line(&h), format!("{errors} of {n} cars"));
+    assert!(has(&h, "Ghost Rider"), "a car with a missing model is an error");
 
-    click(&mut h, "Locked");
+    click(&mut h, &chip(warnings, "warning", "warnings"));
+    assert!(h.state().filter == Filter::Warnings);
+    assert_eq!(car_count_line(&h), format!("{warnings} of {n} cars"));
+    assert!(!has(&h, "Ghost Rider"));
+
+    click(&mut h, "1 locked");
     assert_eq!(car_count_line(&h), format!("1 of {n} cars"));
     assert_has(&h, "Locked Racer");
     assert!(!has(&h, "Ghost Rider"));
@@ -506,7 +514,7 @@ fn clicking_a_car_selects_it_and_duplicates_are_told_apart() {
     let i = h.state().selected.expect("a car is selected");
     let w = ws(&h);
     assert_eq!(w.resources[w.vehicles[i].res].category, "[other]");
-    assert_has(&h, "SPAWN NAME");
+    assert_has(&h, "Spawn name");
     assert_has(&h, "alpha1");
     // Both copies are flagged as duplicates on the car page.
     assert!(h.state().data.as_ref().unwrap().issues[i].iter().any(|i| i.level != Level::Info), "duplicate copy has a problem");
@@ -608,17 +616,21 @@ fn health_card_matches_the_checks() {
         settle(&mut h);
         let errors = issues.iter().filter(|i| i.level == Level::Error).count();
         let real = issues.iter().filter(|i| i.level != Level::Info).count();
-        let title = match (errors, real) {
-            (_, 0) => "Health".to_string(),
-            (0, n) => format!("Health · {n} warning{}", if n == 1 { "" } else { "s" }),
-            (e, _) => format!("Health · {e} problem{} to fix", if e == 1 { "" } else { "s" }),
+        let notes = issues.len() - real;
+        // The fixture has no add-on sounds, so the summary counts the checks only.
+        let summary = health_summary(errors, real - errors, notes);
+        assert_has(&h, "Health check");
+        assert!(labels(&h).iter().any(|l| *l == summary), "car {i}: {summary:?}");
+        let pill = match (errors, real - errors) {
+            (0, 0) => "Ready".to_string(),
+            (0, w) => format!("{w} warning{}", if w == 1 { "" } else { "s" }),
+            (e, _) => format!("{e} error{}", if e == 1 { "" } else { "s" }),
         };
-        assert!(labels(&h).iter().any(|l| plain(l) == title), "car {i}: {title:?}");
+        assert!(labels(&h).iter().any(|l| plain(l) == pill), "car {i}: the {pill:?} pill");
         // Errors and warnings are listed; notes fold into "N notes" (open when there's nothing else).
         for is in issues.iter().filter(|is| is.level != Level::Info || real == 0) {
             assert!(labels(&h).contains(&is.text), "car {i}: issue {:?} shown", is.text);
         }
-        let notes = issues.len() - real;
         if notes > 0 {
             assert_has(&h, &format!("{notes} note"));
         }
@@ -641,17 +653,20 @@ fn overview_tiles_and_resource_table_match_the_workspace() {
     let data = h.state().data.clone().unwrap();
     let ws = &data.ws;
     let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+    let (errors, warnings) = (count(Level::Error), count(Level::Warning));
     let l = labels(&h);
-    // A tile is its number followed by what it counts.
-    let tile = |what: &str| -> String {
-        let at = (1..l.len()).find(|&at| l[at] == what && l[at - 1].parse::<usize>().is_ok()).unwrap_or_else(|| panic!("tile {what:?}"));
-        l[at - 1].clone()
-    };
-    assert_eq!(tile("cars"), ws.vehicles.len().to_string());
-    assert_eq!(tile("resources"), ws.resources.len().to_string());
-    assert_eq!(tile("with locked files"), "1");
-    assert_eq!(tile("cars with errors"), count(Level::Error).to_string());
-    assert_eq!(tile("cars with warnings"), count(Level::Warning).to_string());
+    assert_has(&h, &format!("{} cars in {} resources", ws.vehicles.len(), ws.resources.len()));
+    assert_has(&h, &format!("{errors} car{} errors", if errors == 1 { " has" } else { "s have" }));
+    assert_has(&h, &format!("{warnings} car{} warnings", if warnings == 1 { " has" } else { "s have" }));
+    assert_has(&h, "1 locked");
+
+    // One filled button: the first step. It opens exactly the cars with errors.
+    let first = if errors == 1 { "Show the car".to_string() } else { format!("Show the {errors} cars") };
+    click(&mut h, &first);
+    assert!(h.state().filter == Filter::Errors);
+    assert_eq!(car_count_line(&h), format!("{errors} of {} cars", ws.vehicles.len()));
+    click(&mut h, "Show them");
+    assert!(h.state().filter == Filter::Warnings);
 
     // Table: for each resource, its name is followed by its car count and size.
     for (i, r) in ws.resources.iter().enumerate() {
@@ -1169,6 +1184,38 @@ fn liveries_reload_now_after_a_make() {
     assert!(h.state().livery.rows.is_empty() && !has(&h, "Reload now"));
 }
 
+/// Exercise this page independently of the other pages' layout checks.
+#[test]
+fn liveries_layout_and_snapshots_in_both_modes() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries { return; }
+    for (size, prefix) in [([800.0, 600.0], "small_liveries"), ([1280.0, 800.0], "liveries")] {
+        for advanced in [false, true] {
+            for dark in [true, false] {
+                let mut h = harness(size);
+                loaded(&mut h, &f.root);
+                go_liveries(&mut h);
+                h.state_mut().advanced = advanced;
+                h.state_mut().dark = dark;
+                theme::use_dark(&h.ctx.clone(), dark);
+                settle(&mut h);
+                let mode = if advanced { "advanced" } else { "simple" };
+                let palette = if dark { "dark" } else { "light" };
+                snapshot(&mut h, &format!("{prefix}_{mode}_{palette}_empty"));
+                let img = png(&f.work, "layout.png", [200, 20, 30, 255]);
+                drop_files(&mut h, None, &[img]);
+                wait(&mut h, "image check", |a| a.livery.check.is_some() && !a.livery.thumbs.is_empty());
+                snapshot(&mut h, &format!("{prefix}_{mode}_{palette}"));
+                check_layout(&mut h, "liveries", &["Make liveries", "Add images…", "New folder", "Into resource"]);
+                if advanced {
+                    check_layout(&mut h, "DDS", &["Texture (DDS)", "FORMAT", "SIZE", "MEMORY"]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn liveries_texture_step_is_advanced_only() {
     let _s = serial();
@@ -1249,11 +1296,11 @@ fn dark_light_switching() {
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
     assert!(theme::pal().window == theme::DARK.window);
-    click(&mut h, "Light");
+    click(&mut h, icons::LIGHT);
     assert!(!h.state().dark);
     assert!(theme::pal().window == theme::LIGHT.window);
     assert_eq!(h.ctx.theme(), egui::Theme::Light);
-    click(&mut h, "Dark");
+    click(&mut h, icons::DARK);
     assert!(h.state().dark);
     assert_eq!(h.ctx.theme(), egui::Theme::Dark);
     assert!(theme::pal().window == theme::DARK.window);
@@ -1288,6 +1335,28 @@ fn check_layout(h: &mut H, page: &str, needed: &[&str]) {
 /// Pages at the minimum window size in both themes: no panic, and the controls a user needs are
 /// laid out with a real size inside the window.
 #[test]
+fn conflicts_layout_and_snapshots() {
+    let _s = serial();
+    let f = fixture();
+    for (size, prefix) in [([800.0, 600.0], "small_conflicts"), ([1280.0, 800.0], "conflicts")] {
+        for advanced in [false, true] {
+            for dark in [true, false] {
+                let mut h = harness(size);
+                loaded(&mut h, &f.root);
+                click(&mut h, "Conflicts");
+                click(&mut h, "Show info");
+                h.state_mut().advanced = advanced;
+                h.state_mut().dark = dark;
+                theme::use_dark(&h.ctx.clone(), dark);
+                settle(&mut h);
+                assert_has(&h, "Conflicts between your resources");
+                snapshot(&mut h, &format!("{prefix}_{}_{}", if advanced { "advanced" } else { "simple" }, if dark { "dark" } else { "light" }));
+            }
+        }
+    }
+}
+
+#[test]
 fn every_page_at_the_minimum_window_size() {
     let _s = serial();
     let f = fixture();
@@ -1303,7 +1372,8 @@ fn every_page_at_the_minimum_window_size() {
         h.state_mut().selected = None;
         settle(&mut h);
         snapshot(&mut h, &format!("small_overview_{mode}"));
-        check(&mut h, "overview", &["Reload", "Overview", "Packs", "Liveries", "Advanced", "cars with errors", "cars with warnings"]);
+        let first = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Show the")).expect("the first Next step's button");
+        check(&mut h, "overview", &["Reload", "Overview", "Packs", "Liveries", "Advanced", "Scan again", "All", "1 locked", &first]);
 
         for tab in TABS {
             h.state_mut().advanced = true;
@@ -1364,9 +1434,9 @@ fn snapshots_at_normal_size() {
         wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
         settle(&mut h);
         snapshot(&mut h, "liveries");
-        click(&mut h, "Light");
+        click(&mut h, icons::LIGHT);
         snapshot(&mut h, "liveries_light");
-        click(&mut h, "Dark");
+        click(&mut h, icons::DARK);
     }
 }
 
@@ -1389,9 +1459,9 @@ fn real_folder_smoke() {
     eprintln!("scan: {} resources, {n} cars in {:.1?}", ws(&h).resources.len(), t.elapsed());
     assert!(n > 500);
     assert_eq!(car_count_line(&h), format!("{n} of {n} cars"));
-    for (filter, label) in [(Filter::Problems, "Problems"), (Filter::Locked, "Locked"), (Filter::All, "All")] {
-        click(&mut h, label);
-        assert!(h.state().filter == filter);
+    for (filter, label) in [(Filter::Errors, "Errors"), (Filter::Warnings, "Warnings"), (Filter::Locked, "Locked"), (Filter::All, "All")] {
+        h.state_mut().filter = filter;
+        settle(&mut h);
         eprintln!("{label}: {}", car_count_line(&h));
     }
     snapshot(&mut h, "real_overview");

@@ -158,6 +158,9 @@ impl PackPage {
         }
         let (sounds, dup_name) = (&self.sounds, &self.dup_name);
         let mut changed = false;
+        ui.label(RichText::new("Make tidy packs").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
+        ui.label(theme::muted("Merge car resources into a few neat folders, with every engine sound in one shared resource."));
+        ui.add_space(12.0);
         egui::Panel::left("pack_pick")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }))
             .resizable(true)
@@ -179,7 +182,7 @@ impl PackPage {
                     let mut names = std::collections::HashSet::new();
                     let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed() && names.insert(r.name.to_ascii_lowercase())).map(|(i, _)| i).collect();
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(theme::muted(format!("{} selected", self.selected.len())));
+                        ui.label(theme::muted(format!("{} selected", crate::thousands(self.selected.len() as u64))));
                         let label = if q.is_empty() { "Select all" } else { "Select all shown" };
                         if ui
                             .add_enabled(!tickable.is_empty(), egui::Button::new(icons::label(icons::SELECT_ALL, label)).small())
@@ -213,7 +216,16 @@ impl PackPage {
                             if dup_name[i] {
                                 label += &format!("  ·  {}", if r.category.is_empty() { "(top folder)" } else { &r.category });
                             }
-                            let resp = ui.add_enabled(!locked, egui::Checkbox::new(&mut on, theme::tech(label)));
+                            // Ticked rows get the quiet grey selection fill.
+                            let fill = if on { p.selection } else { egui::Color32::TRANSPARENT };
+                            let resp = egui::Frame::new()
+                                .fill(fill)
+                                .corner_radius(theme::widget_radius())
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add_enabled(!locked, egui::Checkbox::new(&mut on, theme::tech(label)))
+                                })
+                                .inner;
                             let resp = if locked {
                                 resp.on_disabled_hover_text("Escrow-protected: GarageKit leaves bought resources as their author shipped them. Keep it running on its own; its sounds still count towards the audio limit on the Conflicts page.")
                             } else {
@@ -292,9 +304,9 @@ impl PackPage {
                         // Errors first; notes (nothing changes in game) folded away, there can be hundreds.
                         let line = |ui: &mut Ui, is: &PackIssue| {
                             let (g, c) = level_style(is.level);
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.colored_label(c, g);
-                                ui.label(&is.text);
+                                ui.add(egui::Label::new(crate::lead_text(&is.text)).wrap());
                             });
                         };
                         let mut shown: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level != Level::Info).collect();

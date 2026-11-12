@@ -59,10 +59,14 @@ Or build it from source:
 ## Using it
 
 1. Click **Open folder…** and pick your `resources` folder, a car pack or one car.
-2. Pick a car on the left. Its problems are at the top; the tabs show the model, textures, mod parts,
-   files and (in Advanced mode) the meta XML. **⚠ Problems** shows only the cars that need fixing.
-3. **Packs** merges resources and **Liveries** is the livery maker; both walk you through numbered
+2. The overview lists **Next steps**, most urgent first. The one orange button is always the next
+   thing to do (for example **Show the 12 cars** with errors).
+3. Pick a car on the left. Its health check is at the top, with a fix button where GarageKit can fix
+   it. The tabs show the model, textures, mod parts and files. The **errors**, **warnings** and
+   **locked** chips above the list filter it.
+4. **Packs** merges resources and **Liveries** is the livery maker; both walk you through numbered
    steps. **Conflicts** lists everything that clashes between resources across the whole server.
+5. **Advanced** (top right) turns the accent violet and adds raw files, IDs, paths and the meta XML.
 
 GarageKit keeps a small cache in `%LOCALAPPDATA%\GarageKit\cache` so a folder opens faster the next
 time; delete it any time.

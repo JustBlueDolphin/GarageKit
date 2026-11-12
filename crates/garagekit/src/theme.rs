@@ -259,16 +259,6 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hover: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(icon).size(18.0).color(pal().muted)).frame(false)).on_hover_text(hover)
 }
 
-/// A small filled count bubble, e.g. the number of conflicts next to a tab.
-pub fn count_bubble(ui: &mut Ui, n: usize, color: Color32) -> Response {
-    egui::Frame::new()
-        .fill(color)
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(6, 0))
-        .show(ui, |ui| ui.label(RichText::new(n.to_string()).font(semibold(11.0)).color(Color32::WHITE)))
-        .response
-}
-
 /// "① Pick the car": an accent circle with the step number, then the title.
 pub fn section(ui: &mut Ui, step: Option<u8>, title: &str) {
     let p = pal();
@@ -396,7 +386,6 @@ pub fn logo(ui: &mut Ui, size: f32) {
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let p = pal();
     let mut changed = false;
-    ui.spacing_mut().item_spacing.x = 4.0;
     for (v, label) in options {
         let on = *value == *v;
         let text = if on { RichText::new(*label).font(semibold(13.5)).color(p.text) } else { RichText::new(*label).color(p.muted) };
@@ -448,5 +437,15 @@ pub fn count_box(ui: &mut Ui, n: usize, color: Color32) -> Response {
         .corner_radius(4)
         .inner_margin(egui::Margin::symmetric(5, 0))
         .show(ui, |ui| ui.label(RichText::new(n.to_string()).font(semibold(11.5)).color(color)))
+        .response
+}
+
+/// An outlined status in normal case, e.g. "2 warnings" next to a car's name.
+pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, pal().border))
+        .corner_radius(widget_radius())
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| ui.label(RichText::new(text).color(color)))
         .response
 }

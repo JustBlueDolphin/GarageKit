@@ -77,3 +77,14 @@ Each step builds and passes the GUI tests.
    - Liveries: steps, Advanced-only texture step, Reload now, icons.
    - Conflicts: `advanced`, audio meter, wording, empty state, icons.
 7. Refresh the snapshots in both modes and at 800×600 in both modes, then update the README and STATUS.
+
+## Redesign: "Pitlane, One Signal" (2026-11-12, done)
+Chosen from four mockups drawn by different models (A Pitlane Studio, B Quiet Garage, C Pit Lane Slate, D Service Bay), as A's layout and warmth with B's rules:
+- Warm graphite / ivory palette (`theme.rs`), coral accent, violet in Advanced with square corners and accent lines on the window's top and bottom edges.
+- **One signal:** each screen has exactly one filled accent button, on the next thing to do. Selected tabs, chips, cars and rows are a grey fill, never coloured.
+- Header: page tabs with an accent underline, a conflict count box, the Advanced switch and a theme icon button.
+- Car list: a garage health bar, then **All / N errors / N warnings / N locked** chips that size to their text (Errors and Warnings are separate filters now).
+- Overview: "Your garage, at a glance.", ranked Next steps (the first one gets the filled button; an add-on sound meter row), then Resources.
+- Car page: name with a status pill, quiet action row, a Health check whose lines lead with a bold sentence (the first fix is the filled button), underline tabs, "In the garage" / "Ready for your server" summary cards.
+- Conflicts (gpt-6.1-terra), Packs and Liveries (gpt-6-astra) follow the same rules; step 6's Conflicts part is done.
+

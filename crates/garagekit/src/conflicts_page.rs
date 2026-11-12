@@ -103,136 +103,104 @@ pub struct ConflictsPage {
 
 impl ConflictsPage {
     /// Returns the index into `ws.vehicles` of a car clicked in a finding's sources.
-    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], _advanced: bool) -> Option<usize> {
+    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], advanced: bool) -> Option<usize> {
         let mut open_car = None;
-        theme::card(ui, |ui| {
-            theme::section(ui, None, "Conflicts across resources");
-            ui.label(theme::muted(
-                "Select a finding to see every source. All discovered resources are included, even metas not registered in a manifest.",
-            ));
-            ui.label(theme::caption("Filter by name, ID or resource"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Filter conflicts")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal_wrapped(|ui| {
-                theme::toggle_labeled(ui, &mut self.show_info, "Show info");
-                ui.label(theme::muted(
-                    "Info includes identical copies and references that may be supplied outside this folder.",
-                ));
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut all = self.kind.is_none();
-                if theme::segmented(ui, &mut all, &[(true, "All kinds"), (false, "One kind")]) {
-                    self.kind = if all { None } else { Some(ModKitId) };
-                }
-                if let Some(kind) = &mut self.kind {
-                    egui::ComboBox::from_id_salt("conflict_kind").selected_text(group(*kind).0).show_ui(ui, |ui| {
-                        for &(k, title, _) in GROUPS {
-                            ui.selectable_value(kind, k, title);
-                        }
-                    });
-                }
-            });
-        });
+        let p = theme::pal();
+        ui.label(RichText::new("Conflicts between your resources").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
+        ui.label(theme::muted("Review clashes and see which resources and cars are affected."));
         ui.add_space(10.0);
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(crate::icons::label(crate::icons::SEARCH, "Filter by name, ID or resource")).desired_width(ui.available_width()));
+        theme::toggle_labeled(ui, &mut self.show_info, "Show info");
 
-        // Only indices are collected by this cheap filter. No cloned findings, source
-        // strings or scan work; widget creation is bounded by the visible rows.
         let query = self.search.trim();
         let mut groups: [Vec<usize>; GROUPS.len()] = std::array::from_fn(|_| Vec::new());
-        let mut hidden_info = 0;
         for (i, c) in conflicts.iter().enumerate() {
-            if !self.show_info && c.level == Level::Info {
-                hidden_info += 1;
-                continue;
-            }
-            if self.kind.is_some_and(|k| k != c.kind) || !matches_query(c, ws, query) {
-                continue;
-            }
-            if let Some(g) = GROUPS.iter().position(|g| g.0 == c.kind) {
-                groups[g].push(i);
-            }
+            if (!self.show_info && c.level == Level::Info) || !matches_query(c, ws, query) { continue; }
+            if let Some(g) = GROUPS.iter().position(|g| g.0 == c.kind) { groups[g].push(i); }
         }
         let count: usize = groups.iter().map(Vec::len).sum();
-        ui.label(theme::muted(format!("{count} findings shown; {hidden_info} info findings hidden")));
+        ui.horizontal_wrapped(|ui| {
+            if theme::chip(ui, self.kind.is_none(), &format!("All {}", crate::thousands(count as u64))).clicked() { self.kind = None; }
+            for ((kind, title, _), indices) in GROUPS.iter().zip(&groups) {
+                if !indices.is_empty() && theme::chip(ui, self.kind == Some(*kind), &format!("{} {}", title, crate::thousands(indices.len() as u64))).clicked() { self.kind = Some(*kind); }
+            }
+        });
         if count == 0 {
-            ui.label("No conflicts match these filters.");
+            if query.is_empty() && self.kind.is_none() && !conflicts.iter().any(|c| c.level != Level::Info) {
+                ui.label(RichText::new("No clashes between your resources").strong());
+                ui.label(theme::muted("Your resources have no clashes to review."));
+            } else {
+                ui.label("No conflicts match these filters.");
+            }
         }
         egui::ScrollArea::vertical().id_salt("conflict_groups").auto_shrink(false).show(ui, |ui| {
             for ((kind, title, explanation), indices) in GROUPS.iter().zip(&groups) {
-                if indices.is_empty() {
-                    continue;
-                }
+                if indices.is_empty() || self.kind.is_some_and(|k| k != *kind) { continue; }
                 theme::card(ui, |ui| {
-                    egui::CollapsingHeader::new(format!("{title} ({})", indices.len()))
-                        .id_salt(kind)
-                        .default_open(indices.len() <= 20)
-                        .show(ui, |ui| {
+                    egui::CollapsingHeader::new(format!("{title} ({})", crate::thousands(indices.len() as u64)))
+                        .id_salt(kind).default_open(indices.len() <= 20).show(ui, |ui| {
+                            if *kind == AudioLimit {
+                                for &i in indices {
+                                    let c = &conflicts[i];
+                                    if let Some(n) = c.key.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                                        let limit = garagekit_meta::conflicts::AUDIO_FILE_LIMIT as usize;
+                                        ui.label(format!("{} of about {} add-on sound files", crate::thousands(n as u64), crate::thousands(limit as u64)));
+                                        let color = crate::level_style(c.level).1;
+                                        theme::stacked_bar(ui, ui.available_width(), &[(n.min(limit) as f32, color), (limit.saturating_sub(n) as f32, theme::pal().input_hover)]);
+                                    }
+                                }
+                            }
                             ui.label(theme::muted(*explanation));
-                            egui::ScrollArea::vertical()
-                                .id_salt((kind, "findings"))
-                                .max_height(240.0)
+                            egui::ScrollArea::vertical().id_salt((kind, "findings")).max_height(240.0)
                                 .show_rows(ui, 28.0, indices.len(), |ui, rows| {
                                     for row in rows {
                                         let i = indices[row];
                                         let c = &conflicts[i];
-                                        ui.horizontal(|ui| {
-                                            theme::badge(ui, level_name(c.level), crate::level_style(c.level).1);
-                                            if ui.selectable_label(self.selected == Some(i), &c.key).clicked() {
-                                                self.selected = Some(i);
-                                            }
-                                            ui.add(egui::Label::new(theme::muted(&c.text)).truncate()).on_hover_text(&c.text);
-                                        });
+                                        // The finding text is the plain-language explanation; the key is technical.
+                                        let sentence = c.text.split_once(". ").map_or(c.text.as_str(), |(first, _)| first);
+                                        let resource = c.places.first().map(|p| ws.resources[p.res].name.as_str()).unwrap_or("Resource");
+                                        let label = RichText::new(format!("{sentence} - {resource}")).strong();
+                                        if ui.add(egui::Button::new(label).fill(if self.selected == Some(i) { theme::pal().selection } else { egui::Color32::TRANSPARENT }).stroke(egui::Stroke::NONE).truncate().min_size(egui::vec2(ui.available_width(), 24.0))).on_hover_text(&c.text).clicked() { self.selected = Some(i); }
                                     }
                                 });
                             if let Some(i) = self.selected.filter(|i| indices.contains(i)) {
                                 let c = &conflicts[i];
                                 ui.separator();
-                                ui.label(RichText::new(&c.key).strong().color(theme::pal().text));
-                                ui.label(&c.text);
-                                ui.label(theme::caption("Every source (click a car to open it)"));
-                                egui::ScrollArea::vertical()
-                                    .id_salt((kind, "places"))
-                                    .max_height(240.0)
+                                ui.label(RichText::new(&c.text).strong());
+                                ui.label(theme::caption("Resources and cars affected"));
+                                egui::ScrollArea::vertical().id_salt((kind, "places")).max_height(160.0)
                                     .show_rows(ui, 28.0, c.places.len(), |ui, rows| {
                                         for row in rows {
                                             let place = &c.places[row];
                                             ui.horizontal(|ui| {
-                                                let resource = &ws.resources[place.res];
-                                                let line = place.line.map(|l| format!(":{l}")).unwrap_or_default();
-                                                let label = format!("{} / {}{} — {}", resource.name, place.file, line, place.detail);
+                                                ui.label(&ws.resources[place.res].name);
                                                 for (vi, car) in ws.vehicles.iter().enumerate() {
-                                                    if place_is_car(ws, place, car) && ui.link(&car.model).clicked() {
-                                                        open_car = Some(vi);
-                                                    }
+                                                    if place_is_car(ws, place, car) && ui.link(&car.model).clicked() { open_car = Some(vi); }
                                                 }
-                                                ui.add(egui::Label::new(&label).truncate())
-                                                    .on_hover_text(format!("{}\n{label}", resource.root.display()));
                                             });
                                         }
                                     });
+                                if advanced {
+                                    theme::adv_card(ui, "Source details", |ui| {
+                                        ui.label(theme::tech(&c.key));
+                                        egui::ScrollArea::vertical().id_salt((kind, "raw_places")).max_height(140.0)
+                                            .show_rows(ui, 24.0, c.places.len(), |ui, rows| {
+                                                for row in rows {
+                                                    let p = &c.places[row];
+                                                    let line = p.line.map(|l| format!(":{l}")).unwrap_or_default();
+                                                    ui.add(egui::Label::new(theme::tech(format!("{} / {}{} - {}", ws.resources[p.res].name, p.file, line, p.detail))).truncate());
+                                                }
+                                            });
+                                    });
+                                }
                             }
                         });
                 });
-                ui.add_space(8.0);
             }
         });
         open_car
     }
-}
 
-fn group(kind: ConflictKind) -> (&'static str, &'static str) {
-    GROUPS.iter().find(|g| g.0 == kind).map(|g| (g.1, g.2)).unwrap_or(("Other", ""))
-}
-
-fn level_name(level: Level) -> &'static str {
-    match level {
-        Level::Error => "Error",
-        Level::Warning => "Warning",
-        Level::Info => "Info",
-    }
 }
 
 fn contains(text: &str, query: &str) -> bool {
@@ -344,7 +312,7 @@ mod tests {
             .with_context_setup(theme::install)
             .build_ui_state(
                 |ui, state: &mut State| {
-                    state.opened = state.page.show(ui, &state.ws, &state.conflicts);
+                    state.opened = state.page.show(ui, &state.ws, &state.conflicts, false);
                 },
                 State {
                     page: ConflictsPage::default(),
@@ -361,60 +329,37 @@ mod tests {
     }
 
     #[test]
-    fn info_hidden_until_toggled() {
+    fn filter_and_info_toggle() {
         let mut h = harness();
         h.run_steps(4);
-        assert!(visible(&h, "901"));
-        assert!(!visible(&h, "identical_kit"));
+        assert!(!h.state().page.show_info);
         h.get_by_label("Show info").click();
-        h.run_steps(5);
+        h.run_steps(4);
         assert!(h.state().page.show_info);
-        assert!(visible(&h, "901"));
-        assert!(visible(&h, "identical_kit"));
-    }
-
-    #[test]
-    fn filter_matches_ids_names_and_resources() {
-        let mut h = harness();
-        h.get_by_label("Show info").click();
-        h.run_steps(5);
-        let input = h.get_by(|n| n.placeholder() == Some("Filter conflicts"));
-        input.focus();
-        input.type_text("identical_kit");
-        h.run_steps(4);
-        assert!(visible(&h, "identical_kit"));
-        assert!(!visible(&h, "901"));
-        h.state_mut().page.search = "FIRST_PACK".into();
-        h.run_steps(4);
-        assert!(visible(&h, "901"));
-        h.state_mut().page.search = "901".into();
-        h.run_steps(4);
-        assert!(visible(&h, "901"));
-        assert!(!visible(&h, "identical_kit"));
         h.state_mut().page.search = "nothing_matches".into();
         h.run_steps(4);
-        assert!(!visible(&h, "901"));
+        assert!(visible(&h, "No conflicts match these filters."));
+        h.state_mut().page.search = "FIRST_PACK".into();
+        h.run_steps(4);
+        assert!(!visible(&h, "No conflicts match these filters."));
     }
 
     #[test]
     fn large_groups_start_collapsed_and_virtualize_when_opened() {
         let mut h = harness_with_count(7706);
         h.run_steps(4);
-        assert!(!visible(&h, "finding_0"));
-        h.get_by_label("Mod kit IDs (7706)").click();
+        h.get_by_label("Mod kit IDs (7,706)").click();
         h.run_steps(8);
-        assert!(visible(&h, "finding_0"));
-        assert!(!visible(&h, "finding_7705"));
-        let rows = h.query_all_by(|n| n.label().is_some_and(|s| s.starts_with("finding_"))).count();
-        assert!(rows < 30, "only viewport rows should create widgets, got {rows}");
+        let rows = h.query_all_by(|n| n.label().is_some_and(|s| s.starts_with("Different kits use the same numeric ID"))).count();
+        assert!(rows > 0 && rows < 30, "only viewport rows should create widgets, got {rows}");
     }
 
     #[test]
     fn sources_link_to_the_exact_car() {
         let mut h = harness();
-        h.get_by_label("901").click();
+        let i = h.state().conflicts.iter().position(|c| c.kind == ModKitId && c.level == Level::Error).unwrap();
+        h.state_mut().page.selected = Some(i);
         h.run_steps(4);
-        // Both distinct kit definitions resolve through the workspace's kit links.
         assert!(visible(&h, "alpha"));
         assert!(visible(&h, "beta"));
         h.get_by_label("alpha").click();

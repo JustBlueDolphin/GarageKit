@@ -240,10 +240,12 @@ impl LiveryPage {
     pub fn show(&mut self, ui: &mut Ui, data: &Arc<Loaded>, advanced: bool) {
         let ctx = ui.ctx().clone();
         let p = theme::pal();
-        let title = icons::label(icons::NAV_LIVERIES, "Liveries");
+        let title = "Make liveries";
+        ui.label(RichText::new(title).font(theme::semibold(24.0)));
+        ui.label(theme::muted("Turn your images into paint designs for your car."));
+        ui.add_space(10.0);
         let Some(cars) = self.cars.clone() else {
             theme::card(ui, |ui| {
-                theme::section(ui, None, &title);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Finding the cars that have liveries…");
@@ -253,10 +255,9 @@ impl LiveryPage {
         };
         if cars.is_empty() {
             theme::card(ui, |ui| {
-                theme::section(ui, None, &title);
                 match &self.cars_error {
                     Some(e) => {
-                        ui.colored_label(p.bad, icons::label(icons::ERROR, &format!("Couldn't look for liveries. {e}")));
+                        status_line(ui, p.bad, "Couldn't look for liveries.", e);
                     }
                     None => {
                         ui.label(RichText::new("None of your cars have liveries to copy from yet").font(theme::semibold(15.0)));
@@ -337,7 +338,7 @@ impl LiveryPage {
         }
 
         // Too narrow for two columns (small window): the side cards go under the steps instead.
-        let one_column = ui.available_width() < 640.0;
+        let one_column = ui.available_width() < 900.0;
         if !one_column {
             egui::Panel::right("livery_side")
                 .frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 0, top: 0, bottom: 0 }))
@@ -356,11 +357,11 @@ impl LiveryPage {
                     let shop = |l: &garagekit_livery::Livery| if l.shop_name.trim().is_empty() { l.model_name.clone() } else { l.shop_name.clone() };
                     egui::Grid::new("livery_pick").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                         ui.label(theme::caption("Car"));
-                        let label = |c: &Car| format!("{}  ·  {} liveries", data.ws.nice_name(&data.ws.vehicles[c.car_index]), c.liveries.len());
+                        let label = |c: &Car| format!("{}  ·  {} liveries", data.ws.nice_name(&data.ws.vehicles[c.car_index]), crate::thousands(c.liveries.len() as u64));
                         let mut pick = self.car;
                         egui::ComboBox::from_id_salt("livery_car").width(ui.available_width()).selected_text(label(car)).show_ui(ui, |ui| {
                             for (i, c) in cars.iter().enumerate() {
-                                ui.selectable_value(&mut pick, i, label(c));
+                                ui.selectable_value(&mut pick, i, if i == self.car { RichText::new(label(c)).strong() } else { RichText::new(label(c)) });
                             }
                         });
                         if pick != self.car {
@@ -376,7 +377,7 @@ impl LiveryPage {
                             for (i, l) in car.liveries.iter().enumerate() {
                                 let lock = if l.escrowed { format!("{} ", icons::LOCKED) } else { String::new() };
                                 let text = if advanced { theme::tech(format!("{lock}{}  ·  {}", l.model_name, l.shop_name)) } else { RichText::new(format!("{lock}{}", shop(l))) };
-                                ui.add_enabled_ui(!l.escrowed, |ui| ui.selectable_value(&mut t, i, text)).inner.on_disabled_hover_text("Locked by its seller, so it can't be copied");
+                                ui.add_enabled_ui(!l.escrowed, |ui| ui.selectable_value(&mut t, i, if i == self.template { text.strong() } else { text })).inner.on_disabled_hover_text("Locked by its seller, so it can't be copied");
                             }
                         });
                         if t != self.template {
@@ -387,7 +388,7 @@ impl LiveryPage {
                         ui.end_row();
                     });
                     if let Some(issue) = &template.issue {
-                        ui.colored_label(p.warn, icons::label(icons::WARNING, issue));
+                        status_line(ui, p.warn, "Check this template.", issue);
                     }
                     ui.add_space(4.0);
                     if advanced {
@@ -398,27 +399,32 @@ impl LiveryPage {
                             ui.label(theme::tech(format!("New liveries are built from {}.yft  ·  {}", template.model_name, tex_line(t))).color(p.muted));
                         }
                     } else {
-                        ui.label(theme::muted(format!("Your images become new liveries for this car, or replace one of the {} it has now.", car.liveries.len())));
+                        ui.label(theme::muted(format!("Your images become new liveries for this car, or replace one of the {} it has now.", crate::thousands(car.liveries.len() as u64))));
                     }
                 });
                 ui.add_space(10.0);
 
                 // 2 Add your images
                 theme::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        theme::section(ui, Some(2), "Add your images");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            if ui.add_enabled(!self.rows.is_empty(), egui::Button::new(icons::label(icons::CLEAR, "Clear"))).clicked() {
-                                self.rows.clear();
-                                self.selected_row = None;
-                                self.dirty();
-                            }
-                            if theme::accent_button(ui, &icons::label(icons::ADD_IMAGE, "Add images")).clicked()
-                                && let Some(files) = rfd::FileDialog::new().add_filter("Images", &IMAGE_TYPES).set_title("Pick your livery images").pick_files()
-                            {
-                                self.add_images(files, &ctx, None);
-                            }
-                        });
+                    theme::section(ui, Some(2), "Add your images");
+                    ui.horizontal_wrapped(|ui| {
+                        let label = icons::label(icons::ADD_IMAGE, "Add images…");
+                        let add = if self.rows.is_empty() && !matches!(self.report, Some(Ok(_))) {
+                            theme::accent_button(ui, &label)
+                        } else {
+                            ui.button(&label)
+                        };
+                        if add.clicked() {
+                            self.pick_images(&ctx);
+                        }
+                        if ui.add_enabled(!self.rows.is_empty(), egui::Button::new(icons::label(icons::CLEAR, "Clear")))
+                            .on_disabled_hover_text("There are no images to clear yet.").clicked()
+                        {
+                            self.rows.clear();
+                            self.selected_row = None;
+                            self.report = None;
+                            self.dirty();
+                        }
                     });
                     ui.label(theme::muted("Each image becomes one livery. Under SAVE AS, choose whether it's added as a new livery or replaces one the car has. You can also drop images on this window."));
                     ui.add_space(6.0);
@@ -427,7 +433,10 @@ impl LiveryPage {
                             ui.add_space(12.0);
                             ui.label(RichText::new(icons::ADD_IMAGE).size(28.0).color(p.faint));
                             ui.label(RichText::new("No images yet").font(theme::semibold(15.0)).color(p.faint));
-                            ui.label(theme::muted("PNG, PSD, TGA, JPG, BMP, TIFF or DDS, painted on the car's livery template."));
+                            ui.label(theme::muted("Add images painted on the car's livery template, or drop them here."));
+                            if ui.button("Add images…").clicked() {
+                                self.pick_images(&ctx);
+                            }
                             ui.add_space(12.0);
                         });
                     } else {
@@ -498,15 +507,26 @@ impl LiveryPage {
         }
     }
 
+    fn pick_images(&mut self, ctx: &egui::Context) {
+        if let Some(files) = rfd::FileDialog::new().add_filter("Images", &IMAGE_TYPES).set_title("Pick your livery images").pick_files() {
+            self.add_images(files, ctx, None);
+        }
+    }
+
     fn rows_table(&mut self, ui: &mut Ui, car: &Car, naming: &Naming) {
         let p = theme::pal();
         let statuses = self.check.as_ref().map(|c| c.items.clone()).unwrap_or_default();
         let checked = self.checked_generation == self.generation && self.check.is_some();
         let mut remove = None;
         let mut changed = false;
+        let selected_row = self.selected_row;
         // Wider than the card in a normal window: scroll sideways rather than slide under the side panel.
         egui::ScrollArea::horizontal().id_salt("livery_rows_scroll").show(ui, |ui| {
-        egui::Grid::new("livery_rows").num_columns(6).striped(true).spacing([12.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new("livery_rows").num_columns(6).with_row_color(move |row, style| {
+            if row > 0 && selected_row == Some(row - 1) { Some(p.selection) }
+            else if row % 2 == 1 { Some(style.visuals.faint_bg_color) }
+            else { None }
+        }).spacing([12.0, 8.0]).show(ui, |ui| {
             for h in ["Your image", "Save as", "Mod shop name", "Label", "Status", ""] {
                 ui.label(theme::caption(h));
             }
@@ -524,7 +544,7 @@ impl LiveryPage {
                                 // The grid column starts as wide as its header; wrapping here
                                 // would stack the file name one letter per line.
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                ui.label(theme::tech(file_name));
+                                ui.label(if self.selected_row == Some(i) { theme::tech(file_name).strong() } else { theme::tech(file_name) });
                                 ui.label(theme::muted(format!("{w} × {h}")));
                             });
                         }
@@ -583,10 +603,14 @@ impl LiveryPage {
                         ui.spinner();
                     }
                     Some(s) if s.issues.is_empty() => {
-                        ui.label(theme::tech(icons::label(icons::OK, s.model_name.as_deref().unwrap_or("ready"))).color(p.good));
+                        ui.vertical(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            ui.label(RichText::new("Ready").strong().color(p.good));
+                            ui.label(theme::tech(s.model_name.as_deref().unwrap_or("ready")));
+                        });
                     }
                     Some(s) => {
-                        ui.colored_label(p.bad, icons::label(icons::ERROR, &s.issues.join(" ")));
+                        status_line(ui, p.bad, &icons::label(icons::ERROR, "Check this image."), &s.issues.join(" "));
                     }
                     None => {
                         ui.label("");
@@ -645,15 +669,20 @@ impl LiveryPage {
             let checked = self.checked_generation == self.generation && self.check.is_some();
             let ok = checked && self.check.as_ref().is_some_and(Check::is_ok);
             let no_folder = self.new_folder && self.out_dir.trim().is_empty();
-            let ready = !self.rows.is_empty() && !self.running && ok && !no_folder;
+            let made = matches!(self.report, Some(Ok(_)));
+            let ready = !self.rows.is_empty() && !self.running && !made && ok && !no_folder;
             if let Some(c) = &self.check
                 && checked
             {
                 for issue in &c.issues {
-                    ui.colored_label(p.bad, icons::label(icons::ERROR, issue));
+                    status_line(ui, p.bad, "Fix this before making liveries.", issue);
                 }
             }
-            let why = if self.running || ready {
+            let why = if self.running {
+                Some("Making your liveries…")
+            } else if made {
+                Some("Reload to see your new liveries.")
+            } else if ready {
                 None
             } else if self.rows.is_empty() {
                 Some("Add an image in step 2 first.")
@@ -664,7 +693,13 @@ impl LiveryPage {
             } else {
                 Some("Fix what's marked in red first.")
             };
-            let go = theme::big_accent_button(ui, &icons::label(icons::RUN, "Make liveries"), ready);
+            let label = icons::label(icons::RUN, "Make liveries");
+            let go = if self.rows.is_empty() || made {
+                ui.add_enabled(ready, egui::Button::new(label))
+            } else {
+                theme::big_accent_button(ui, &label, ready)
+            };
+            let go = go.on_disabled_hover_text(why.unwrap_or("Wait for the current job to finish."));
             if let Some(why) = why {
                 ui.label(theme::muted(why));
             }
@@ -702,7 +737,7 @@ impl LiveryPage {
             }
             match &self.report {
                 Some(Ok(r)) => {
-                    ui.colored_label(p.good, icons::label(icons::OK, &format!("Done: {} files written, {} backed up.", r.written.len(), r.backups.len())));
+                    status_line(ui, p.good, "Done:", &format!("{} files written, {} backed up.", crate::thousands(r.written.len() as u64), crate::thousands(r.backups.len() as u64)));
                     for n in &r.notes {
                         ui.label(theme::muted(n));
                     }
@@ -724,7 +759,7 @@ impl LiveryPage {
                     });
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(p.bad, icons::label(icons::ERROR, e));
+                    status_line(ui, p.bad, "Couldn't make the liveries.", e);
                 }
                 None => {}
             }
@@ -760,7 +795,7 @@ impl LiveryPage {
 
         // Liveries on this car
         theme::card(ui, |ui| {
-            theme::section(ui, None, &format!("Liveries on this car ({})", car.liveries.len()));
+            theme::section(ui, None, &format!("Liveries on this car ({})", crate::thousands(car.liveries.len() as u64)));
             let replacing: Vec<usize> = self
                 .rows
                 .iter()
@@ -772,7 +807,7 @@ impl LiveryPage {
             let mut replace_with: Option<usize> = None;
             for (li, l) in car.liveries.iter().enumerate() {
                 let selected = li == self.template;
-                let fill = if replacing.contains(&li) { p.selection } else { Color32::TRANSPARENT };
+                let fill = if selected || replacing.contains(&li) { p.selection } else { Color32::TRANSPARENT };
                 let resp = egui::Frame::new().fill(fill).corner_radius(theme::widget_radius()).inner_margin(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
@@ -784,7 +819,7 @@ impl LiveryPage {
                             ui.label(RichText::new(&l.shop_name).font(theme::semibold(14.0)));
                             ui.horizontal_wrapped(|ui| {
                                 if selected {
-                                    theme::badge(ui, "Copy from", p.accent);
+                                    theme::badge(ui, "Copy from", p.muted);
                                 }
                                 if replacing.contains(&li) {
                                     theme::badge(ui, "Replacing", p.warn);
@@ -844,4 +879,12 @@ fn checker(ui: &Ui, rect: egui::Rect) {
             painter.rect_filled(egui::Rect::from_min_size(min, egui::vec2(s, s)).intersect(rect), 0.0, b);
         }
     }
+}
+
+/// Plain-language lead stays distinct from the detail and wraps in narrow cards.
+fn status_line(ui: &mut Ui, color: Color32, lead: &str, detail: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(lead).strong().color(color));
+        ui.label(detail);
+    });
 }
