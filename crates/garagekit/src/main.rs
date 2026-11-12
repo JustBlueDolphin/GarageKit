@@ -391,7 +391,12 @@ impl eframe::App for App {
         }
         let left = if home { 0 } else { 12 };
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.window).inner_margin(egui::Margin { left, right: 12, top: 12, bottom: 12 })).show(ui, |ui| match self.page {
-            Page::Liveries => self.livery.show(ui, &data),
+            Page::Liveries => {
+                self.livery.show(ui, &data, self.advanced);
+                if self.livery.take_reload() && let Some(f) = self.folder.clone() {
+                    self.open(f, &ctx);
+                }
+            }
             Page::Packs => self.pack.show(ui, &data, self.advanced),
             Page::Conflicts => {
                 if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts) {

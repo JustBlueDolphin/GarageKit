@@ -872,11 +872,11 @@ fn liveries_page_before_the_car_scan_finishes() {
         let i = find_car(&h, "gstbulgts1");
         h.state_mut().selected = Some(i);
         settle(&mut h);
-        assert!(!has(&h, "Make liveries"), "no livery button before the scan is done");
+        assert!(disabled(&h, "Make liveries"), "the livery button is greyed out until the scan is done");
     }
     click(&mut h, "Liveries");
     assert_eq!(h.state().page, Page::Liveries);
-    assert_has(&h, "Finding the cars that have YFT liveries…");
+    assert_has(&h, "Finding the cars that have liveries…");
     // Dropping images here is ignored (nothing to attach them to) and doesn't panic.
     let img = png(&f.work, "early.png", [1, 2, 3, 255]);
     drop_files(&mut h, None, &[img]);
@@ -895,7 +895,12 @@ fn liveries_page_with_no_livery_cars() {
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
     go_liveries(&mut h);
-    assert_has(&h, "None of the cars in this folder have YFT liveries");
+    assert_has(&h, "None of your cars have liveries to copy from yet");
+    assert_has(&h, "A livery car is one that already comes with at least one paint design");
+    assert!(!has(&h, "VMT_LIVERY_MOD") && !has(&h, "YFT"), "Simple mode keeps to plain words");
+    h.state_mut().advanced = true;
+    settle(&mut h);
+    assert_has(&h, "VMT_LIVERY_MOD");
 }
 
 #[test]
@@ -919,8 +924,12 @@ fn liveries_car_template_and_texture_pickers() {
     assert_has(&h, "Liveries on this car (3)");
     assert_has(&h, "White Stripes");
     assert!(!h.state().livery.texture.is_empty(), "a texture is picked by default");
+    // Simple mode names the livery by its mod shop name; Advanced by its model.
+    assert!(h.query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox && n.value().as_deref() == Some("White Stripes")).next().is_some());
+    h.state_mut().advanced = true;
+    settle(&mut h);
 
-    // Template combo box.
+    // "Copy from" combo box.
     let g = h.state().livery.generation;
     click(&mut h, "bulgts_liv1");
     click(&mut h, "bulgts_liv2  ·  Blue Stripes");
@@ -973,7 +982,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
         assert!(r.height() < 30.0 && r.width() > 40.0, "{text:?} is laid out on one line, not wrapped letter by letter: {r:?}");
     }
     // The remove button is reachable, not hidden under the side panel.
-    let x = h.get_all_by_label("✖").next().unwrap().rect();
+    let x = h.get_all_by_label(icons::REMOVE).next().unwrap().rect();
     let side = find(&h, "Preview").rect();
     assert!(x.right() <= side.left(), "{x:?} runs under the side panel at {side:?}");
 
@@ -1006,7 +1015,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     // The re-check landing moves the rows; click only once it is in.
     wait(&mut h, "the re-check", |a| a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
     // Remove one row, then clear.
-    h.get_all_by_label("✖").next().unwrap().click();
+    h.get_all_by_label(icons::REMOVE).next().unwrap().click();
     settle(&mut h);
     assert_eq!(h.state().livery.rows.len(), 1);
     assert_eq!(h.state().livery.rows[0].path, b);
@@ -1069,7 +1078,10 @@ fn liveries_make_into_a_new_folder() {
     settle(&mut h);
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
     assert!(!disabled(&h, "Make liveries"));
-    // The toggle's label flips it and counts as a change.
+    // Keeping the .dds files is an Advanced extra. The toggle's label flips it and counts as a change.
+    assert!(!has(&h, "Also save the .dds textures"));
+    h.state_mut().advanced = true;
+    settle(&mut h);
     let g = h.state().livery.generation;
     click(&mut h, "Also save the .dds textures");
     assert!(!h.state().livery.save_dds);
@@ -1090,7 +1102,7 @@ fn liveries_make_into_a_new_folder() {
         other => panic!("make failed: {other:?}"),
     }
     assert_has(&h, "Done:");
-    assert_has(&h, "Reload the folder");
+    assert_has(&h, "Reload now");
     assert!(out.is_dir());
     // A second run into the same folder is refused by the check.
     h.state_mut().livery.dirty();
@@ -1125,6 +1137,76 @@ fn liveries_make_into_the_resource() {
     wait(&mut h, "the rescan", |a| a.data.is_some());
     go_liveries(&mut h);
     assert_eq!(h.state().livery.cars.as_ref().unwrap()[0].liveries.len(), 4);
+}
+
+#[test]
+fn liveries_reload_now_after_a_make() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1600.0, 900.0]);
+    let a = png(&f.work, "fresh.png", [250, 120, 10, 255]);
+    livery_ready(&mut h, &f, &[a]);
+    assert!(!has(&h, "Reload now"), "nothing to reload for before a make");
+    click(&mut h, "Into resource");
+    wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
+    click(&mut h, "Make liveries");
+    wait(&mut h, "make", |a| !a.livery.running);
+    assert!(matches!(h.state().livery.report, Some(Ok(_))), "make failed: {:?}", h.state().livery.report);
+    assert_has(&h, "Reload now");
+    assert!(!has(&h, "Reload the folder"));
+
+    let first = h.state().data.clone().unwrap();
+    click(&mut h, "Reload now");
+    assert!(h.state().loading.is_some() || h.state().data.as_ref().is_some_and(|d| !Arc::ptr_eq(d, &first)), "Reload now starts a fresh scan");
+    wait(&mut h, "the rescan", |a| a.data.as_ref().is_some_and(|d| !Arc::ptr_eq(d, &first)));
+    assert_eq!(h.state().page, Page::Liveries, "still on the Liveries page");
+    wait(&mut h, "the livery car scan", |a| a.livery.cars.is_some());
+    assert_eq!(h.state().livery.cars.as_ref().unwrap()[0].liveries.len(), 4, "the new livery is listed");
+    assert_has(&h, "Liveries on this car (4)");
+    assert!(h.state().livery.rows.is_empty() && !has(&h, "Reload now"));
+}
+
+#[test]
+fn liveries_texture_step_is_advanced_only() {
+    let _s = serial();
+    let f = fixture();
+    if !f.liveries {
+        return;
+    }
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    go_liveries(&mut h);
+    let advanced_only = ["Texture (DDS)", "Mod kit", "Next free livery", "Also save the .dds textures", "mipmaps"];
+    for step in ["Pick the car", "Add your images", "Make"] {
+        assert!(labels(&h).iter().any(|l| l == step), "step {step:?} is shown");
+    }
+    for extra in advanced_only {
+        assert!(!has(&h, extra), "{extra:?} is hidden in Simple mode");
+    }
+    let default = h.state().livery.texture.clone();
+    assert!(!default.is_empty());
+
+    h.state_mut().advanced = true;
+    settle(&mut h);
+    for extra in advanced_only {
+        assert_has(&h, extra);
+    }
+    assert!(h.query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox && n.value().is_some_and(|v| v.starts_with(&default) && v.contains("mips"))).next().is_some(), "the texture picker shows {default}");
+
+    // A texture picked in Advanced doesn't linger, unseen, in Simple mode.
+    let textures: Vec<String> = h.state().livery.cars.as_ref().unwrap()[0].liveries[0].textures.iter().map(|t| t.name_or_empty().to_string()).collect();
+    if let Some(other) = textures.iter().find(|t| **t != default) {
+        h.state_mut().livery.texture = other.clone();
+        settle(&mut h);
+        assert_eq!(&h.state().livery.texture, other, "Advanced keeps the picked texture");
+    }
+    h.state_mut().advanced = false;
+    settle(&mut h);
+    assert!(!has(&h, "Texture (DDS)"));
+    assert_eq!(h.state().livery.texture, default, "Simple mode uses the livery's own texture");
 }
 
 #[test]

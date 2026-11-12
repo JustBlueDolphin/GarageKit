@@ -1,7 +1,7 @@
-//! Liveries page: the YFT Livery Maker, built into GarageKit. Same four steps: pick the car,
-//! add your images, check the texture, choose the output.
+//! Liveries page: the YFT Livery Maker, built into GarageKit. Three steps: pick the car, add
+//! your images, make. Advanced mode adds the texture (DDS) step and the technical names.
 
-use crate::{Loaded, mb, show_in_explorer, theme};
+use crate::{Loaded, icons, mb, show_in_explorer, theme};
 use eframe::egui::{self, Color32, RichText, Ui};
 use garagekit_core::formats::{GraphicsMode, Resource, TextureInfo, decode_rgba, pick_mip, yft_textures};
 use garagekit_livery::{Car, Check, Item, Job, Output, Report, SaveAs, check, imaging, list_cars_cached, LiveryCache, make, naming::Naming};
@@ -51,6 +51,10 @@ pub struct LiveryPage {
     pub(crate) running: bool,
     pub(crate) progress: (f32, String),
     pub(crate) report: Option<Result<Report, String>>,
+    /// The last make wrote into the car's resource (so a reload shows it right away).
+    made_in_place: bool,
+    /// "Reload now" was clicked; the app picks it up with [`LiveryPage::take_reload`].
+    reload: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -78,6 +82,8 @@ impl Default for LiveryPage {
             running: false,
             progress: (0.0, String::new()),
             report: None,
+            made_in_place: false,
+            reload: false,
             tx,
             rx,
         }
@@ -226,28 +232,43 @@ impl LiveryPage {
         if self.new_folder { Output::NewFolder(PathBuf::from(self.out_dir.trim())) } else { Output::IntoResource }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, data: &Arc<Loaded>) {
+    /// True once after "Reload now" was clicked: the app then reloads the folder (the page can't).
+    pub(crate) fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload)
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, data: &Arc<Loaded>, advanced: bool) {
         let ctx = ui.ctx().clone();
         let p = theme::pal();
+        let title = icons::label(icons::NAV_LIVERIES, "Liveries");
         let Some(cars) = self.cars.clone() else {
             theme::card(ui, |ui| {
-                theme::section(ui, None, "🎨 Liveries");
+                theme::section(ui, None, &title);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Finding the cars that have YFT liveries…");
+                    ui.label("Finding the cars that have liveries…");
                 });
             });
             return;
         };
         if cars.is_empty() {
             theme::card(ui, |ui| {
-                theme::section(ui, None, "🎨 Liveries");
+                theme::section(ui, None, &title);
                 match &self.cars_error {
                     Some(e) => {
-                        ui.colored_label(p.bad, format!("✖ Couldn't look for liveries. {e}"));
+                        ui.colored_label(p.bad, icons::label(icons::ERROR, &format!("Couldn't look for liveries. {e}")));
                     }
                     None => {
-                        ui.label("None of the cars in this folder have YFT liveries (VMT_LIVERY_MOD parts in their mod kit) to copy from.");
+                        ui.label(RichText::new("None of your cars have liveries to copy from yet").font(theme::semibold(15.0)));
+                        ui.label(theme::muted(
+                            "A livery car is one that already comes with at least one paint design you can pick in the mod shop. GarageKit copies one of those to make yours, so add such a car to this folder first.",
+                        ));
+                        if advanced {
+                            ui.add_space(6.0);
+                            theme::adv_card(ui, "What counts", |ui| {
+                                ui.label(theme::tech("VMT_LIVERY_MOD parts in the car's mod kit (carcols.meta), each with a readable .yft"));
+                            });
+                        }
                     }
                 }
             });
@@ -262,10 +283,12 @@ impl LiveryPage {
             self.template = i;
         }
         let template = &car.liveries[self.template];
-        if !template.textures.iter().any(|t| t.name_or_empty() == self.texture)
-            && let Some(t) = template.textures.first()
+        // Simple mode has no texture picker, so it always uses the template's own livery texture.
+        let known = template.textures.iter().any(|t| t.name_or_empty() == self.texture);
+        if let Some(first) = template.textures.first().map(|t| t.name_or_empty())
+            && (!known || (!advanced && self.texture != first))
         {
-            self.texture = t.name_or_empty().to_string();
+            self.texture = first.to_string();
             self.dirty();
         }
         let tex = template.textures.iter().find(|t| t.name_or_empty() == self.texture).cloned();
@@ -319,20 +342,21 @@ impl LiveryPage {
             egui::Panel::right("livery_side")
                 .frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 0, top: 0, bottom: 0 }))
                 .resizable(false)
-                .exact_size((ui.available_width() * 0.45).clamp(260.0, 360.0))
+                .exact_size((ui.available_width() * 0.4).clamp(260.0, 360.0))
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("livery_side_scroll").show(ui, |ui| self.side(ui, car, tex.as_ref(), data));
+                    egui::ScrollArea::vertical().id_salt("livery_side_scroll").show(ui, |ui| self.side(ui, car, tex.as_ref(), advanced));
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("livery_main_scroll").show(ui, |ui| {
-                // ① Pick the car
+                // 1 Pick the car
                 theme::card(ui, |ui| {
                     theme::section(ui, Some(1), "Pick the car");
+                    let shop = |l: &garagekit_livery::Livery| if l.shop_name.trim().is_empty() { l.model_name.clone() } else { l.shop_name.clone() };
                     egui::Grid::new("livery_pick").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                         ui.label(theme::caption("Car"));
-                        let label = |c: &Car| format!("{}  —  {} YFT liveries", data.ws.nice_name(&data.ws.vehicles[c.car_index]), c.liveries.len());
+                        let label = |c: &Car| format!("{}  ·  {} liveries", data.ws.nice_name(&data.ws.vehicles[c.car_index]), c.liveries.len());
                         let mut pick = self.car;
                         egui::ComboBox::from_id_salt("livery_car").width(ui.available_width()).selected_text(label(car)).show_ui(ui, |ui| {
                             for (i, c) in cars.iter().enumerate() {
@@ -345,12 +369,14 @@ impl LiveryPage {
                         }
                         ui.end_row();
 
-                        ui.label(theme::caption("Template"));
+                        ui.label(theme::caption("Copy from")).on_hover_text("The livery your new ones are copied from. Pick one that sits right on the car.");
                         let mut t = self.template;
-                        egui::ComboBox::from_id_salt("livery_template").width(ui.available_width()).selected_text(&template.model_name).show_ui(ui, |ui| {
+                        let selected = if advanced { theme::tech(&template.model_name) } else { RichText::new(shop(template)) };
+                        egui::ComboBox::from_id_salt("livery_template").width(ui.available_width()).selected_text(selected).show_ui(ui, |ui| {
                             for (i, l) in car.liveries.iter().enumerate() {
-                                let text = format!("{}{}  ·  {}", if l.escrowed { "🔒 " } else { "" }, l.model_name, l.shop_name);
-                                ui.add_enabled_ui(!l.escrowed, |ui| ui.selectable_value(&mut t, i, text));
+                                let lock = if l.escrowed { format!("{} ", icons::LOCKED) } else { String::new() };
+                                let text = if advanced { theme::tech(format!("{lock}{}  ·  {}", l.model_name, l.shop_name)) } else { RichText::new(format!("{lock}{}", shop(l))) };
+                                ui.add_enabled_ui(!l.escrowed, |ui| ui.selectable_value(&mut t, i, text)).inner.on_disabled_hover_text("Locked by its seller, so it can't be copied");
                             }
                         });
                         if t != self.template {
@@ -359,61 +385,50 @@ impl LiveryPage {
                             self.dirty();
                         }
                         ui.end_row();
-
-                        ui.label(theme::caption("Texture"));
-                        let mut chosen = self.texture.clone();
-                        egui::ComboBox::from_id_salt("livery_texture")
-                            .width(ui.available_width())
-                            .selected_text(tex.as_ref().map(|t| format!("{}  ({})", t.name_or_empty(), tex_line(t))).unwrap_or_else(|| "—".into()))
-                            .show_ui(ui, |ui| {
-                                for t in &template.textures {
-                                    ui.selectable_value(&mut chosen, t.name_or_empty().to_string(), format!("{}  ({})", t.name_or_empty(), tex_line(t)));
-                                }
-                            });
-                        if chosen != self.texture {
-                            self.texture = chosen;
-                            self.dirty();
-                        }
-                        ui.end_row();
                     });
                     if let Some(issue) = &template.issue {
-                        ui.colored_label(p.warn, format!("⚠ {issue}"));
+                        ui.colored_label(p.warn, icons::label(icons::WARNING, issue));
                     }
                     ui.add_space(4.0);
-                    let kit = data.ws.kit(car.kit);
-                    ui.label(theme::muted(format!("•  Mod kit {} — new liveries are added to it.", kit.kit_name)));
-                    ui.label(theme::muted(format!("•  Next free livery: {}.yft  (or replace one of the {} on the right)", naming.model_name(), car.liveries.len())));
-                    if let Some(t) = &tex {
-                        ui.label(theme::muted(format!("•  New liveries are built from {}.yft  ·  {}", template.model_name, tex_line(t))));
+                    if advanced {
+                        let kit = data.ws.kit(car.kit);
+                        ui.label(theme::tech(format!("Mod kit {}: new liveries are added to it.", kit.kit_name)).color(p.muted));
+                        ui.label(theme::tech(format!("Next free livery: {}.yft", naming.model_name())).color(p.muted));
+                        if let Some(t) = &tex {
+                            ui.label(theme::tech(format!("New liveries are built from {}.yft  ·  {}", template.model_name, tex_line(t))).color(p.muted));
+                        }
+                    } else {
+                        ui.label(theme::muted(format!("Your images become new liveries for this car, or replace one of the {} it has now.", car.liveries.len())));
                     }
                 });
                 ui.add_space(10.0);
 
-                // ② Your liveries
+                // 2 Add your images
                 theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        theme::section(ui, Some(2), "Your liveries");
+                        theme::section(ui, Some(2), "Add your images");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            if ui.button("Clear").clicked() {
+                            if ui.add_enabled(!self.rows.is_empty(), egui::Button::new(icons::label(icons::CLEAR, "Clear"))).clicked() {
                                 self.rows.clear();
                                 self.selected_row = None;
                                 self.dirty();
                             }
-                            if theme::accent_button(ui, "+  Add images").clicked()
+                            if theme::accent_button(ui, &icons::label(icons::ADD_IMAGE, "Add images")).clicked()
                                 && let Some(files) = rfd::FileDialog::new().add_filter("Images", &IMAGE_TYPES).set_title("Pick your livery images").pick_files()
                             {
                                 self.add_images(files, &ctx, None);
                             }
                         });
                     });
-                    ui.label(theme::muted("Each image becomes a livery. Pick in SAVE AS whether it's added as a new livery or replaces one of the car's. You can also drop images on this window."));
+                    ui.label(theme::muted("Each image becomes one livery. Under SAVE AS, choose whether it's added as a new livery or replaces one the car has. You can also drop images on this window."));
                     ui.add_space(6.0);
                     if self.rows.is_empty() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(16.0);
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(icons::ADD_IMAGE).size(28.0).color(p.faint));
                             ui.label(RichText::new("No images yet").font(theme::semibold(15.0)).color(p.faint));
                             ui.label(theme::muted("PNG, PSD, TGA, JPG, BMP, TIFF or DDS, painted on the car's livery template."));
-                            ui.add_space(16.0);
+                            ui.add_space(12.0);
                         });
                     } else {
                         self.rows_table(ui, car, &naming);
@@ -421,32 +436,55 @@ impl LiveryPage {
                 });
                 ui.add_space(10.0);
 
-                // ③ Texture
-                theme::card(ui, |ui| {
-                    theme::section(ui, Some(3), "Texture (DDS)");
-                    if let Some(t) = &tex {
+                // Texture: Advanced only. Simple mode uses the template's own texture as it is.
+                if advanced {
+                    theme::adv_card(ui, "Texture (DDS)", |ui| {
+                        let line = |t: &TextureInfo| format!("{}  ({})", t.name_or_empty(), tex_line(t));
                         egui::Grid::new("livery_tex").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                            ui.label(theme::caption("Format"));
-                            ui.label(format!("{}  ·  same as the car's livery", t.format.friendly_name()));
+                            ui.label(theme::caption("Texture"));
+                            let mut chosen = self.texture.clone();
+                            egui::ComboBox::from_id_salt("livery_texture")
+                                .width(ui.available_width())
+                                .selected_text(tex.as_ref().map(|t| theme::tech(line(t))).unwrap_or_else(|| RichText::new("None")))
+                                .show_ui(ui, |ui| {
+                                    for t in &template.textures {
+                                        ui.selectable_value(&mut chosen, t.name_or_empty().to_string(), theme::tech(line(t)));
+                                    }
+                                });
+                            if chosen != self.texture {
+                                self.texture = chosen;
+                                self.dirty();
+                            }
                             ui.end_row();
-                            ui.label(theme::caption("Size"));
-                            ui.label("Same as the car's livery");
-                            ui.end_row();
-                            ui.label(theme::caption("Mipmaps"));
-                            ui.label(t.mips.to_string());
-                            ui.end_row();
+                            if let Some(t) = &tex {
+                                ui.label(theme::caption("Format"));
+                                ui.label(theme::tech(format!("{}  ·  same as the car's livery", t.format.friendly_name())));
+                                ui.end_row();
+                                ui.label(theme::caption("Size"));
+                                let last = t.mips.max(1) - 1;
+                                let mips = if last == 0 { "no mipmaps".to_string() } else { format!("{} mipmaps down to {}×{}", t.mips, (t.width >> last).max(1), (t.height >> last).max(1)) };
+                                ui.label(theme::tech(format!("{}×{}, {mips}", t.width, t.height)));
+                                ui.end_row();
+                                ui.label(theme::caption("Memory"));
+                                ui.label(theme::tech(format!("{} of game memory per livery", mb(t.memory_bytes()))));
+                                ui.end_row();
+                            }
                         });
-                        let smallest = (t.width >> (t.mips.max(1) - 1)).max(1);
-                        ui.colored_label(p.good, format!("✓ {}×{} with {} mipmaps ({}×{} down to {}×{})", t.width, t.height, t.mips, t.width, t.height, smallest, (t.height >> (t.mips.max(1) - 1)).max(1)));
-                        ui.label(theme::muted("Transparent edges are cleaned up, so there are no dark or white outlines in game."));
-                        ui.label(theme::muted(format!("Each livery texture uses {} of game memory.", mb(t.memory_bytes()))));
-                    } else {
-                        ui.label(theme::muted("Pick a template with a readable texture."));
-                    }
-                });
+                        if tex.is_some() {
+                            ui.label(theme::muted("Your images are resized to this. Transparent edges are cleaned up, so there are no dark or white outlines in game."));
+                        } else {
+                            ui.label(theme::muted("Pick a livery with a readable texture to copy from."));
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+
+                // 3 Make
+                self.make_card(ui, car, data, advanced);
+                self.result_card(ui);
                 if one_column {
                     ui.add_space(10.0);
-                    self.side(ui, car, tex.as_ref(), data);
+                    self.side(ui, car, tex.as_ref(), advanced);
                 }
             });
         });
@@ -474,6 +512,7 @@ impl LiveryPage {
             }
             ui.end_row();
             for (i, row) in self.rows.iter_mut().enumerate() {
+                let file_name = row.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 ui.horizontal(|ui| {
                     match self.thumbs.get(&row.path) {
                         Some(Ok((w, h, t))) => {
@@ -485,12 +524,12 @@ impl LiveryPage {
                                 // The grid column starts as wide as its header; wrapping here
                                 // would stack the file name one letter per line.
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                ui.label(row.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                                ui.label(theme::tech(file_name));
                                 ui.label(theme::muted(format!("{w} × {h}")));
                             });
                         }
                         Some(Err(e)) => {
-                            ui.colored_label(p.bad, format!("✖ {}", row.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).on_hover_text(e);
+                            ui.colored_label(p.bad, icons::label(icons::ERROR, &file_name)).on_hover_text(e);
                         }
                         None => {
                             ui.spinner();
@@ -512,7 +551,8 @@ impl LiveryPage {
                         egui::ComboBox::from_id_salt(("save_as", i)).selected_text(current).show_ui(ui, |ui| {
                             ui.selectable_value(&mut pick, None, "Add as a new livery");
                             for (li, l) in car.liveries.iter().enumerate() {
-                                ui.selectable_value(&mut pick, Some(li), format!("Replace {}  ·  {}", l.model_name, l.shop_name));
+                                let lock = if l.escrowed { format!("{} ", icons::LOCKED) } else { String::new() };
+                                ui.selectable_value(&mut pick, Some(li), format!("{lock}Replace {}  ·  {}", l.model_name, l.shop_name));
                             }
                         });
                         let now = match pick {
@@ -532,10 +572,10 @@ impl LiveryPage {
                         changed = true;
                     }
                 });
-                if ui.add(egui::TextEdit::singleline(&mut row.shop_name).desired_width(140.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut row.shop_name).desired_width(140.0).min_size(egui::vec2(140.0, 0.0))).changed() {
                     changed = true;
                 }
-                if ui.add(egui::TextEdit::singleline(&mut row.label).hint_text("auto").desired_width(110.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut row.label).hint_text("auto").desired_width(110.0).min_size(egui::vec2(110.0, 0.0))).changed() {
                     changed = true;
                 }
                 match statuses.get(i) {
@@ -543,16 +583,16 @@ impl LiveryPage {
                         ui.spinner();
                     }
                     Some(s) if s.issues.is_empty() => {
-                        ui.colored_label(p.good, format!("✓ {}", s.model_name.as_deref().unwrap_or("ready")));
+                        ui.label(theme::tech(icons::label(icons::OK, s.model_name.as_deref().unwrap_or("ready"))).color(p.good));
                     }
                     Some(s) => {
-                        ui.colored_label(p.bad, format!("✖ {}", s.issues.join(" ")));
+                        ui.colored_label(p.bad, icons::label(icons::ERROR, &s.issues.join(" ")));
                     }
                     None => {
                         ui.label("");
                     }
                 }
-                if ui.small_button("✖").on_hover_text("Remove this image").clicked() {
+                if ui.small_button(icons::REMOVE).on_hover_text("Remove this image").clicked() {
                     remove = Some(i);
                 }
                 ui.end_row();
@@ -570,7 +610,129 @@ impl LiveryPage {
         }
     }
 
-    fn side(&mut self, ui: &mut Ui, car: &Car, tex: Option<&TextureInfo>, data: &Arc<Loaded>) {
+    /// Step 3: where the files go, then the Make button with the reason it's greyed out.
+    fn make_card(&mut self, ui: &mut Ui, car: &Car, data: &Arc<Loaded>, advanced: bool) {
+        let p = theme::pal();
+        let ctx = ui.ctx().clone();
+        theme::card(ui, |ui| {
+            theme::section(ui, Some(3), "Make");
+            if theme::segmented(ui, &mut self.new_folder, &[(true, "New folder"), (false, "Into resource")]) {
+                self.dirty();
+            }
+            if self.new_folder {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 48.0).max(60.0);
+                    if ui.add(egui::TextEdit::singleline(&mut self.out_dir).hint_text("Pick an empty or new folder").desired_width(width)).changed() {
+                        self.dirty();
+                    }
+                    if ui.button(icons::OPEN_FOLDER).on_hover_text("Choose the folder…").clicked()
+                        && let Some(d) = rfd::FileDialog::new().set_title("Where should the new files go?").pick_folder()
+                    {
+                        let name = data.ws.vehicles[car.car_index].model.clone();
+                        self.out_dir = d.join(format!("{name}_liveries")).display().to_string();
+                        self.dirty();
+                    }
+                });
+                ui.label(theme::muted("Makes a folder laid out like your resource. Copy it over the resource to install."));
+            } else {
+                ui.label(theme::muted("Writes straight into the car's resource. Every file it changes is backed up first."));
+            }
+            if advanced && theme::toggle_labeled(ui, &mut self.save_dds, "Also save the .dds textures").changed() {
+                self.dirty();
+            }
+            ui.add_space(8.0);
+
+            let checked = self.checked_generation == self.generation && self.check.is_some();
+            let ok = checked && self.check.as_ref().is_some_and(Check::is_ok);
+            let no_folder = self.new_folder && self.out_dir.trim().is_empty();
+            let ready = !self.rows.is_empty() && !self.running && ok && !no_folder;
+            if let Some(c) = &self.check
+                && checked
+            {
+                for issue in &c.issues {
+                    ui.colored_label(p.bad, icons::label(icons::ERROR, issue));
+                }
+            }
+            let why = if self.running || ready {
+                None
+            } else if self.rows.is_empty() {
+                Some("Add an image in step 2 first.")
+            } else if no_folder {
+                Some("Choose where the new files go.")
+            } else if !checked {
+                Some("Checking your images…")
+            } else {
+                Some("Fix what's marked in red first.")
+            };
+            let go = theme::big_accent_button(ui, &icons::label(icons::RUN, "Make liveries"), ready);
+            if let Some(why) = why {
+                ui.label(theme::muted(why));
+            }
+            if go.clicked() {
+                self.running = true;
+                self.report = None;
+                self.made_in_place = !self.new_folder;
+                self.progress = (0.0, "Starting…".into());
+                let (tx, ctx2, data2) = (self.tx.clone(), ctx.clone(), data.clone());
+                let (car2, template2, texture2, items, output, save_dds) = (car.clone(), self.template, self.texture.clone(), self.items(), self.output(), self.save_dds);
+                std::thread::spawn(move || {
+                    let job = Job { workspace: &data2.ws, car: car2, template_livery: template2, template_texture: texture2, items, output, save_dds };
+                    let mut progress = |f: f32, s: &str| {
+                        let _ = tx.send(Msg::Progress(f, s.to_string()));
+                        ctx2.request_repaint();
+                    };
+                    let r = guarded(|| make(&job, &mut progress).map_err(|e| e.0)).and_then(|r| r);
+                    let _ = tx.send(Msg::Done(r));
+                    ctx2.request_repaint();
+                });
+            }
+        });
+    }
+
+    /// Progress while making, then what was written and the way on: instructions, folder, reload.
+    fn result_card(&mut self, ui: &mut Ui) {
+        if !self.running && self.report.is_none() {
+            return;
+        }
+        let p = theme::pal();
+        ui.add_space(10.0);
+        theme::card(ui, |ui| {
+            if self.running {
+                ui.add(egui::ProgressBar::new(self.progress.0).text(&self.progress.1).fill(p.accent));
+            }
+            match &self.report {
+                Some(Ok(r)) => {
+                    ui.colored_label(p.good, icons::label(icons::OK, &format!("Done: {} files written, {} backed up.", r.written.len(), r.backups.len())));
+                    for n in &r.notes {
+                        ui.label(theme::muted(n));
+                    }
+                    ui.label(theme::muted(if !self.made_in_place {
+                        "Once the new folder is copied over the resource, reload to see the liveries here."
+                    } else {
+                        "Reload to see the new liveries here."
+                    }));
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::accent_button(ui, &icons::label(icons::RELOAD, "Reload now")).on_hover_text("Reads the folder again").clicked() {
+                            self.reload = true;
+                        }
+                        if ui.button(icons::label(icons::FILE, "What to do next")).clicked() {
+                            let _ = std::process::Command::new("notepad").arg(&r.instructions_path).spawn();
+                        }
+                        if ui.button(icons::label(icons::OPEN_FOLDER, "Open folder")).clicked() {
+                            show_in_explorer(&r.instructions_path);
+                        }
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(p.bad, icons::label(icons::ERROR, e));
+                }
+                None => {}
+            }
+        });
+    }
+
+    /// Beside the steps: the preview and the car's own liveries (click to copy from, drop to replace).
+    fn side(&mut self, ui: &mut Ui, car: &Car, tex: Option<&TextureInfo>, advanced: bool) {
         let p = theme::pal();
         let ctx = ui.ctx().clone();
         // Preview
@@ -590,8 +752,8 @@ impl LiveryPage {
                 ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.label(theme::muted(name));
             }
-            if let Some(t) = tex {
-                ui.label(theme::muted(tex_line(t)));
+            if advanced && let Some(t) = tex {
+                ui.label(theme::tech(tex_line(t)).color(p.muted));
             }
         });
         ui.add_space(10.0);
@@ -611,7 +773,7 @@ impl LiveryPage {
             for (li, l) in car.liveries.iter().enumerate() {
                 let selected = li == self.template;
                 let fill = if replacing.contains(&li) { p.selection } else { Color32::TRANSPARENT };
-                let resp = egui::Frame::new().fill(fill).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                let resp = egui::Frame::new().fill(fill).corner_radius(theme::widget_radius()).inner_margin(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                         checker(ui, rect);
@@ -620,17 +782,17 @@ impl LiveryPage {
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&l.shop_name).font(theme::semibold(14.0)));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if selected {
-                                    theme::badge(ui, "Template", p.accent);
+                                    theme::badge(ui, "Copy from", p.accent);
                                 }
                                 if replacing.contains(&li) {
                                     theme::badge(ui, "Replacing", p.warn);
                                 }
                                 if l.escrowed {
-                                    theme::badge(ui, "🔒 Locked", p.faint);
+                                    theme::badge(ui, &icons::label(icons::LOCKED, "Locked"), p.faint).on_hover_text("Locked by its seller (escrow), so it can't be copied from");
                                 }
-                                ui.label(theme::muted(format!("{}.yft", l.model_name)));
+                                ui.label(theme::tech(if advanced { format!("{}.yft", l.model_name) } else { l.model_name.clone() }).color(p.muted));
                             });
                         });
                     });
@@ -652,8 +814,8 @@ impl LiveryPage {
                     }
                 }
             }
-            ui.label(theme::muted("Click a livery to build from it. Double-click one, or drop an image on it, to replace it."));
-            if ui.add_sized([ui.available_width(), 30.0], egui::Button::new("⟳  Replace with an image…")).clicked() {
+            ui.label(theme::muted("Click a livery to copy from it. Double-click one, or drop an image on it, to replace it."));
+            if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(icons::label(icons::REPLACE, "Replace with an image…"))).clicked() {
                 replace_with = Some(self.template);
             }
             if let Some(li) = replace_with
@@ -662,96 +824,6 @@ impl LiveryPage {
                 self.add_images(vec![f], &ctx, Some(li));
             }
         });
-        ui.add_space(10.0);
-
-        // ④ Output
-        theme::card(ui, |ui| {
-            theme::section(ui, Some(4), "Output");
-            if theme::segmented(ui, &mut self.new_folder, &[(true, "New folder"), (false, "Into resource")]) {
-                self.dirty();
-            }
-            if self.new_folder {
-                ui.horizontal(|ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut self.out_dir).hint_text("Pick an empty or new folder").desired_width(ui.available_width() - 40.0)).changed() {
-                        self.dirty();
-                    }
-                    if ui.button("📂").clicked()
-                        && let Some(d) = rfd::FileDialog::new().set_title("Where should the new files go?").pick_folder()
-                    {
-                        let name = data.ws.vehicles[car.car_index].model.clone();
-                        self.out_dir = d.join(format!("{name}_liveries")).display().to_string();
-                        self.dirty();
-                    }
-                });
-                ui.label(theme::muted("Makes a folder laid out like your resource. Copy it over the resource to install."));
-            } else {
-                ui.label(theme::muted("Writes straight into the car's resource. Every file it changes is backed up first."));
-            }
-            if theme::toggle_labeled(ui, &mut self.save_dds, "Also save the .dds textures").changed() {
-                self.dirty();
-            }
-            ui.add_space(8.0);
-
-            let ready = !self.rows.is_empty()
-                && !self.running
-                && self.checked_generation == self.generation
-                && self.check.as_ref().is_some_and(Check::is_ok)
-                && (!self.new_folder || !self.out_dir.trim().is_empty());
-            if let Some(c) = &self.check
-                && self.checked_generation == self.generation
-            {
-                for issue in &c.issues {
-                    ui.colored_label(p.bad, format!("✖ {issue}"));
-                }
-            }
-            if theme::big_accent_button(ui, "▶  Make liveries", ready).clicked() {
-                self.running = true;
-                self.report = None;
-                self.progress = (0.0, "Starting…".into());
-                let (tx, ctx2, data2) = (self.tx.clone(), ctx.clone(), data.clone());
-                let (car2, template2, texture2, items, output, save_dds) = (car.clone(), self.template, self.texture.clone(), self.items(), self.output(), self.save_dds);
-                std::thread::spawn(move || {
-                    let job = Job { workspace: &data2.ws, car: car2, template_livery: template2, template_texture: texture2, items, output, save_dds };
-                    let mut progress = |f: f32, s: &str| {
-                        let _ = tx.send(Msg::Progress(f, s.to_string()));
-                        ctx2.request_repaint();
-                    };
-                    let r = guarded(|| make(&job, &mut progress).map_err(|e| e.0)).and_then(|r| r);
-                    let _ = tx.send(Msg::Done(r));
-                    ctx2.request_repaint();
-                });
-            }
-        });
-        ui.add_space(10.0);
-
-        if self.running || self.report.is_some() {
-            theme::card(ui, |ui| {
-                if self.running {
-                    ui.add(egui::ProgressBar::new(self.progress.0).text(&self.progress.1).fill(p.accent));
-                }
-                match &self.report {
-                    Some(Ok(r)) => {
-                        ui.colored_label(p.good, format!("✔ Done: {} files written, {} backed up.", r.written.len(), r.backups.len()));
-                        for n in &r.notes {
-                            ui.label(theme::muted(n));
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button("📄 What to do next").clicked() {
-                                let _ = std::process::Command::new("notepad").arg(&r.instructions_path).spawn();
-                            }
-                            if ui.button("📂 Open folder").clicked() {
-                                show_in_explorer(&r.instructions_path);
-                            }
-                        });
-                        ui.label(theme::muted("Reload the folder (top left) to see the new liveries in GarageKit."));
-                    }
-                    Some(Err(e)) => {
-                        ui.colored_label(p.bad, format!("✖ {e}"));
-                    }
-                    None => {}
-                }
-            });
-        }
     }
 }
 
