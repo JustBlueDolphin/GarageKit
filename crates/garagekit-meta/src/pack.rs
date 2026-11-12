@@ -85,12 +85,21 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "\\r"))
 }
 
-fn collision(set: &mut PackSet, seen: &mut HashMap<String, String>, key: String, owner: &str, consequence: &str) {
-    if let Some(first) = seen.get(&key) {
-        set.issue(Level::Error, format!("Duplicate {key} in {first} and {owner}. {consequence}"));
-    } else {
-        seen.insert(key, owner.into());
+/// Two resources defining one name or ID is only a conflict when the definitions differ; an identical
+/// copy (the same car in two packs) loads the same data either way. Whitespace is ignored.
+fn collision(set: &mut PackSet, seen: &mut HashMap<String, (String, String)>, key: String, owner: &str, body: &str, consequence: &str) {
+    let body: String = body.split_whitespace().collect();
+    match seen.get(&key) {
+        Some((first, b)) if *b != body => set.issue(Level::Error, format!("Duplicate {key} in {first} and {owner}, defined differently. {consequence}")),
+        Some(_) => {}
+        None => {
+            seen.insert(key, (owner.into(), body));
+        }
     }
+}
+
+fn span_text<'a>(text: &'a str, span: &std::ops::Range<usize>) -> &'a str {
+    text.get(span.clone()).unwrap_or("")
 }
 
 /// Metas loaded through a wildcard on their standard file name, in manifest order.
@@ -223,20 +232,20 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
             }
             let d = &m.data;
             for v in &d.vehicles {
-                collision(&mut set, &mut ids, format!("spawn name {}", v.model_name.to_ascii_lowercase()), &r.name, "Only one car definition will win.");
+                collision(&mut set, &mut ids, format!("spawn name {}", v.model_name.to_ascii_lowercase()), &r.name, span_text(&m.text, &v.span), "Only one car definition will win.");
             }
             for h in &d.handling {
-                collision(&mut set, &mut ids, format!("handling name {}", h.handling_name.to_ascii_lowercase()), &r.name, "Cars may use the wrong handling.");
+                collision(&mut set, &mut ids, format!("handling name {}", h.handling_name.to_ascii_lowercase()), &r.name, span_text(&m.text, &h.span), "Cars may use the wrong handling.");
             }
             for k in &d.kits {
                 if let Some(id) = k.id {
-                    collision(&mut set, &mut ids, format!("mod kit id {id}"), &r.name, "Mod shop options may disappear or belong to another car.");
+                    collision(&mut set, &mut ids, format!("mod kit id {id}"), &r.name, span_text(&m.text, &k.span), "Mod shop options may disappear or belong to another car.");
                 }
             }
             for (kind, entries) in [("siren", &d.sirens), ("light", &d.lights)] {
                 for e in entries {
                     if let Some(id) = e.id {
-                        collision(&mut set, &mut ids, format!("{kind} id {id}"), &r.name, "Cars may use the wrong lights or sirens.");
+                        collision(&mut set, &mut ids, format!("{kind} id {id}"), &r.name, span_text(&m.text, &e.span), "Cars may use the wrong lights or sirens.");
                     }
                 }
             }
@@ -292,10 +301,15 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
             // loose downloads without a manifest are the exception, their models are meant to be.
             if f.in_stream || (r.manifest.is_none() && f.kind.is_streamed()) {
                 if let Some(first) = streams.get(&f.name_lower) {
-                    match (fs::read(first), fs::read(&src)) {
-                        (Ok(a), Ok(b)) if a == b => {}
-                        (Ok(_), Ok(_)) => set.issue(Level::Error, format!("Stream file {} has different content in {} and {}. FiveM streams by filename; only the first copy was kept, so the other car may look wrong.", f.name_lower, first.display(), src.display())),
-                        _ => set.issue(Level::Error, format!("Cannot compare stream file {}. Only the first copy was kept; check the source files.", src.display())),
+                    // Different sizes are different files, without reading either.
+                    let same = match fs::metadata(first) {
+                        Ok(m) if m.len() != f.size => Ok(false),
+                        _ => fs::read(first).and_then(|a| fs::read(&src).map(|b| a == b)),
+                    };
+                    match same {
+                        Ok(true) => {}
+                        Ok(false) => set.issue(Level::Error, format!("Stream file {} has different content in {} and {}. FiveM streams by filename; only the first copy was kept, so the other car may look wrong.", f.name_lower, first.display(), src.display())),
+                        Err(_) => set.issue(Level::Error, format!("Cannot compare stream file {}. Only the first copy was kept; check the source files.", src.display())),
                     }
                     continue;
                 }
@@ -357,7 +371,8 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
                     remap.iter().filter(|(rel, _)| matches(&df.path, rel)).map(|(_, dest)| dest.clone()).collect()
                 };
                 if found.is_empty() {
-                    set.issue(Level::Warning, format!("{}/{} ({}) matches no file in that resource, so it was left out of the pack. It couldn't have been loading before either.", r.name, df.path, df.kind));
+                    // Info: nothing changes in game, and old car packs often list files they never shipped.
+                    set.issue(Level::Info, format!("{}/{} ({}) matches no file in that resource, so it was left out of the pack. It couldn't have been loading before either.", r.name, df.path, df.kind));
                     continue;
                 }
                 if is_audio(&df.kind) {
@@ -919,16 +934,29 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_names_and_ids_are_errors() {
+    fn duplicate_names_and_ids_are_errors_only_when_defined_differently() {
         let t = tempfile::tempdir().unwrap();
         fixture(t.path(), "alpha", 1);
         fixture(t.path(), "beta", 1);
-        for f in ["vehicles.meta", "handling.meta"] {
+        // Identical copies (the same car in two resources) load the same data: not a conflict.
+        for f in ["vehicles.meta", "handling.meta", "carcols.meta"] {
             fs::copy(t.path().join("alpha").join(f), t.path().join("beta").join(f)).unwrap();
         }
         let set = plan(&Workspace::load(t.path()), &[0, 1], "pack", 1);
+        assert!(errors(&set).is_empty(), "{:?}", set.issues);
+        // Defined differently: every kind is an error.
+        let differ = |f: &str, from: &str, to: &str| {
+            let p = t.path().join("beta").join(f);
+            fs::write(&p, fs::read_to_string(&p).unwrap().replacen(from, to, 1)).unwrap();
+        };
+        differ("vehicles.meta", "</modelName>", "</modelName><gameName>OTHER</gameName>");
+        differ("handling.meta", "1234", "999");
+        differ("carcols.meta", "alpha_kit", "beta_kit");
+        differ("carcols.meta", "<Lights><Item><id value=\"1\"/>", "<Lights><Item><id value=\"1\"/><x/>");
+        differ("carcols.meta", "<Sirens><Item><id value=\"1\"/>", "<Sirens><Item><id value=\"1\"/><x/>");
+        let set = plan(&Workspace::load(t.path()), &[0, 1], "pack", 1);
         for term in ["spawn name", "handling name", "mod kit id", "siren id", "light id"] {
-            assert!(errors(&set).iter().any(|e| e.contains(term)), "{term}");
+            assert!(errors(&set).iter().any(|e| e.contains(term) && e.contains("defined differently")), "{term}: {:?}", set.issues);
         }
         let out = tempfile::tempdir().unwrap();
         assert!(apply(&set, out.path()).is_err());

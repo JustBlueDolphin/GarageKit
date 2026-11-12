@@ -757,8 +757,9 @@ fn pack_select_all_skips_locked_and_follows_the_filter() {
     click(&mut h, "Select all");
     let locked = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
     let rows = h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count();
-    assert_eq!(h.state().pack.selected.len(), rows - 1, "every row but the locked one");
+    assert_eq!(h.state().pack.selected.len(), rows - 2, "every row but the locked one and the second alpha");
     assert!(!h.state().pack.selected.contains(&locked));
+    assert_eq!(h.state().pack.selected.iter().filter(|&&i| ws(&h).resources[i].name == "alpha").count(), 1, "one copy of a duplicated resource");
     click(&mut h, "Clear");
     h.state_mut().pack.search = "BROK".into();
     settle(&mut h);

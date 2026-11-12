@@ -5,10 +5,11 @@ use crate::theme;
 use crate::{level_style, mb};
 use eframe::egui::{self, RichText, Ui};
 use garagekit_meta::checks::Level;
-use garagekit_meta::pack::{self, PackPlan, PackSet};
+use garagekit_meta::pack::{self, PackIssue, PackPlan, PackSet};
 use garagekit_meta::workspace::Workspace;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub struct PackPage {
@@ -18,13 +19,15 @@ pub struct PackPage {
     /// How many vehicle packs to split the cars into.
     pub(crate) split: usize,
     pub(crate) plan: Option<PackSet>,
+    /// A check running on a worker thread (big selections read many files).
+    pub(crate) checking: Option<Receiver<PackSet>>,
     pub(crate) building: Option<Receiver<Result<Vec<PathBuf>, String>>>,
     pub(crate) result: Option<Result<Vec<PathBuf>, String>>,
 }
 
 impl Default for PackPage {
     fn default() -> Self {
-        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, building: None, result: None }
+        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, building: None, result: None }
     }
 }
 
@@ -54,7 +57,21 @@ impl PackPage {
         self.result = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, advanced: bool) {
+    pub fn show(&mut self, ui: &mut Ui, data: &Arc<crate::Loaded>, advanced: bool) {
+        let ws: &Workspace = &data.ws;
+        if let Some(rx) = &self.checking {
+            match rx.try_recv() {
+                Ok(set) => {
+                    self.plan = Some(set);
+                    self.checking = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.checking = None;
+                    self.result = Some(Err("The check stopped unexpectedly. Nothing was written.".into()));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.building {
             let done = match rx.try_recv() {
                 Ok(r) => Some(r),
@@ -95,13 +112,15 @@ impl PackPage {
                     let shown = |i: usize, r: &garagekit_meta::resource::Resource| {
                         (per_res[i] > 0 || sounds[i]) && (q.is_empty() || r.name.to_lowercase().contains(&q) || r.category.to_lowercase().contains(&q))
                     };
-                    let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed()).map(|(i, _)| i).collect();
+                    // One copy per resource name: a folder holding the same pack twice would otherwise merge it twice.
+                    let mut names = std::collections::HashSet::new();
+                    let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed() && names.insert(r.name.to_ascii_lowercase())).map(|(i, _)| i).collect();
                     ui.horizontal(|ui| {
                         ui.label(theme::muted(format!("{} selected", self.selected.len())));
                         let label = if q.is_empty() { "Select all" } else { "Select all shown" };
                         if ui
                             .add_enabled(!tickable.is_empty(), egui::Button::new(label).small())
-                            .on_hover_text("Ticks every resource in the list that can be packed (not the 🔒 locked ones)")
+                            .on_hover_text("Ticks every resource in the list that can be packed (not the 🔒 locked ones), one copy of each name")
                             .clicked()
                         {
                             self.selected.extend(tickable.iter().copied());
@@ -174,10 +193,23 @@ impl PackPage {
                         ui.colored_label(p.bad, "Use only letters, numbers, - and _ (it becomes the folder and the ensure name).");
                     }
                     let ready = name_ok && !self.selected.is_empty();
-                    // shortcut: plans on the UI thread; it only reads files whose names clash, move to a thread if packs get huge.
-                    if ui.add_enabled(ready, egui::Button::new("🔍 Check pack")).on_disabled_hover_text("Pick at least one resource and a valid name").clicked() {
+                    // Hundreds of resources mean thousands of files to compare: check on a worker thread.
+                    if self.checking.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Checking {} resources…", self.selected.len()));
+                        });
+                    } else if ui.add_enabled(ready, egui::Button::new("🔍 Check pack")).on_disabled_hover_text("Pick at least one resource and a valid name").clicked() {
                         let sel: Vec<usize> = self.selected.iter().copied().collect();
-                        self.plan = Some(pack::plan(ws, &sel, &self.name, self.split));
+                        let (data, name, split) = (Arc::clone(data), self.name.clone(), self.split);
+                        let (tx, rx) = channel();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(pack::plan(&data.ws, &sel, &name, split));
+                            ctx.request_repaint();
+                        });
+                        self.checking = Some(rx);
+                        self.plan = None;
                         self.result = None;
                     }
                     if let Some(set) = &self.plan {
@@ -190,11 +222,25 @@ impl PackPage {
                         if !set.issues.iter().any(|i| i.level != Level::Info) {
                             ui.colored_label(p.good, "✔ No conflicts found");
                         }
-                        for is in &set.issues {
+                        // Errors first; notes (nothing changes in game) folded away, there can be hundreds.
+                        let line = |ui: &mut Ui, is: &PackIssue| {
                             let (g, c) = level_style(is.level);
                             ui.horizontal_wrapped(|ui| {
                                 ui.colored_label(c, g);
                                 ui.label(&is.text);
+                            });
+                        };
+                        let mut shown: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level != Level::Info).collect();
+                        shown.sort_by_key(|i| i.level);
+                        for is in shown {
+                            line(ui, is);
+                        }
+                        let notes: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level == Level::Info).collect();
+                        if !notes.is_empty() {
+                            ui.collapsing(format!("ℹ {} note{}", notes.len(), if notes.len() == 1 { "" } else { "s" }), |ui| {
+                                for is in notes {
+                                    line(ui, is);
+                                }
                             });
                         }
                     }

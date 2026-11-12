@@ -370,7 +370,7 @@ impl eframe::App for App {
         egui::Panel::left("cars").frame(body).resizable(true).default_size(330.0).show_separator_line(false).show(ui, |ui| self.car_list(ui, &data, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.window).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 12 })).show(ui, |ui| match self.selected {
             _ if self.livering => self.livery.show(ui, &data),
-            _ if self.packing => self.pack.show(ui, &data.ws, self.advanced),
+            _ if self.packing => self.pack.show(ui, &data, self.advanced),
             _ if self.conflicting => {
                 if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts) {
                     self.conflicting = false;
