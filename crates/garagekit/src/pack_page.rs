@@ -1,6 +1,7 @@
 //! Pack manager page: pick car and sound resources, check the set, write it laid out like the big
 //! vehicle packs (one folder per car, optional split by name, one shared audio resource).
 
+use crate::icons;
 use crate::theme;
 use crate::{level_style, mb};
 use eframe::egui::{self, RichText, Ui};
@@ -10,6 +11,7 @@ use garagekit_meta::workspace::Workspace;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub struct PackPage {
@@ -20,7 +22,11 @@ pub struct PackPage {
     pub(crate) split: usize,
     pub(crate) plan: Option<PackSet>,
     /// A check running on a worker thread (big selections read many files).
-    pub(crate) checking: Option<Receiver<(PackSet, Vec<u64>)>>,
+    pub(crate) checking: Option<Receiver<(u64, PackSet, Vec<u64>)>>,
+    /// Bumped on every change to the ticks, name or split; a check result from an older one is dropped.
+    generation: u64,
+    /// When the automatic check starts (a moment after the last change, so typing doesn't restart it).
+    due: Option<Instant>,
     /// Size of each pack in `plan`, read once with the check (it stats every file).
     plan_bytes: Vec<u64>,
     pub(crate) building: Option<Receiver<Result<Vec<PathBuf>, String>>>,
@@ -32,9 +38,11 @@ pub struct PackPage {
 
 impl Default for PackPage {
     fn default() -> Self {
-        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
+        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, generation: 0, due: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
     }
 }
+
+const AUTO_CHECK_DELAY: Duration = Duration::from_millis(400);
 
 fn pack_bytes(p: &PackPlan) -> u64 {
     let copies: u64 = p.copies.iter().filter_map(|c| std::fs::metadata(&c.source).ok()).map(|m| m.len()).sum();
@@ -52,10 +60,43 @@ impl PackPage {
     /// Ticks one resource (from a car page's "Add to a pack"); the old check no longer applies.
     pub(crate) fn add_resource(&mut self, res: usize) {
         if self.selected.insert(res) {
-            self.plan = None;
-            self.checking = None;
-            self.result = None;
+            self.invalidate();
         }
+    }
+
+    fn name_ok(&self) -> bool {
+        !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    fn ready(&self) -> bool {
+        self.name_ok() && !self.selected.is_empty()
+    }
+
+    /// The ticks, name or split changed: the old check no longer applies, and a new one starts shortly.
+    fn invalidate(&mut self) {
+        self.plan = None;
+        self.result = None;
+        self.checking = None;
+        self.generation += 1;
+        self.due = self.ready().then(|| Instant::now() + AUTO_CHECK_DELAY);
+    }
+
+    /// Hundreds of resources mean thousands of files to compare: check on a worker thread.
+    fn start_check(&mut self, data: &Arc<crate::Loaded>, ctx: &egui::Context) {
+        let sel: Vec<usize> = self.selected.iter().copied().collect();
+        let (data, name, split, generation) = (Arc::clone(data), self.name.clone(), self.split, self.generation);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let set = pack::plan(&data.ws, &sel, &name, split);
+            let bytes = set.packs.iter().map(pack_bytes).collect();
+            let _ = tx.send((generation, set, bytes));
+            ctx.request_repaint();
+        });
+        self.checking = Some(rx);
+        self.plan = None;
+        self.result = None;
+        self.due = None;
     }
 
     /// Writes the checked set into `parent/<pack name>...` on a worker thread.
@@ -75,9 +116,11 @@ impl PackPage {
         let ws: &Workspace = &data.ws;
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
-                Ok((set, bytes)) => {
-                    self.plan = Some(set);
-                    self.plan_bytes = bytes;
+                Ok((generation, set, bytes)) => {
+                    if generation == self.generation {
+                        self.plan = Some(set);
+                        self.plan_bytes = bytes;
+                    }
                     self.checking = None;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -125,8 +168,8 @@ impl PackPage {
             .show(ui, |ui| {
                 theme::card(ui, |ui| {
                     theme::section(ui, Some(1), "Pick the resources");
-                    ui.label(theme::muted("Tick the car and sound resources to pack. 🔒 locked ones can't be packed."));
-                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Filter resources").desired_width(f32::INFINITY));
+                    ui.label(theme::muted(format!("Tick the car and sound resources to pack. {} Locked ones can't be packed.", icons::LOCKED)));
+                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(icons::label(icons::SEARCH, "Filter resources")).desired_width(f32::INFINITY));
                     let q = self.search.to_lowercase();
                     // What the list shows, and of that what can be ticked.
                     let shown = |i: usize, r: &garagekit_meta::resource::Resource| {
@@ -135,18 +178,18 @@ impl PackPage {
                     // One copy per resource name: a folder holding the same pack twice would otherwise merge it twice.
                     let mut names = std::collections::HashSet::new();
                     let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed() && names.insert(r.name.to_ascii_lowercase())).map(|(i, _)| i).collect();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(theme::muted(format!("{} selected", self.selected.len())));
                         let label = if q.is_empty() { "Select all" } else { "Select all shown" };
                         if ui
-                            .add_enabled(!tickable.is_empty(), egui::Button::new(label).small())
-                            .on_hover_text("Ticks every resource in the list that can be packed (not the 🔒 locked ones), one copy of each name")
+                            .add_enabled(!tickable.is_empty(), egui::Button::new(icons::label(icons::SELECT_ALL, label)).small())
+                            .on_hover_text("Ticks every resource in the list that can be packed (not the locked ones), one copy of each name")
                             .clicked()
                         {
                             self.selected.extend(tickable.iter().copied());
                             changed = true;
                         }
-                        if ui.small_button("Clear").clicked() {
+                        if ui.add(egui::Button::new(icons::label(icons::CLEAR, "Clear")).small()).clicked() {
                             self.selected.clear();
                             changed = true;
                         }
@@ -165,12 +208,12 @@ impl PackPage {
                                 (n, false) => format!("{n} car{}", if n == 1 { "" } else { "s" }),
                                 (n, true) => format!("{n} car{} + sounds", if n == 1 { "" } else { "s" }),
                             };
-                            let mut label = format!("{}{}  ({what})", if locked { "🔒 " } else { "" }, r.name);
+                            let mut label = format!("{}{}  ({what})", if locked { format!("{} ", icons::LOCKED) } else { String::new() }, r.name);
                             // Two copies of one resource in different folders would otherwise look the same.
                             if dup_name[i] {
                                 label += &format!("  ·  {}", if r.category.is_empty() { "(top folder)" } else { &r.category });
                             }
-                            let resp = ui.add_enabled(!locked, egui::Checkbox::new(&mut on, label));
+                            let resp = ui.add_enabled(!locked, egui::Checkbox::new(&mut on, theme::tech(label)));
                             let resp = if locked {
                                 resp.on_disabled_hover_text("Escrow-protected: GarageKit leaves bought resources as their author shipped them. Keep it running on its own; its sounds still count towards the audio limit on the Conflicts page.")
                             } else {
@@ -185,8 +228,7 @@ impl PackPage {
                 });
             });
         if changed {
-            self.plan = None;
-            self.result = None;
+            self.invalidate();
         }
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -198,52 +240,54 @@ impl PackPage {
                     ui.horizontal(|ui| {
                         ui.label(theme::caption("Pack name"));
                         if ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(ui.available_width().min(260.0))).changed() {
-                            self.plan = None;
+                            self.invalidate();
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(theme::caption("Split cars into"));
-                        let unit = if self.split == 1 { " pack" } else { " packs" };
-                        if ui.add(egui::DragValue::new(&mut self.split).range(1..=12).suffix(unit)).changed() {
-                            self.plan = None;
+                        let before = self.split;
+                        if ui.add_enabled(self.split > 1, egui::Button::new(icons::MINUS)).on_hover_text("One pack fewer").clicked() {
+                            self.split -= 1;
+                        }
+                        ui.label(format!("{} pack{}", self.split, if self.split == 1 { "" } else { "s" }));
+                        if ui.add_enabled(self.split < 12, egui::Button::new(icons::ADD)).on_hover_text("One pack more").clicked() {
+                            self.split += 1;
+                        }
+                        if self.split != before {
+                            self.invalidate();
                         }
                         ui.label(theme::muted("by name, like a_to_m and n_to_z"));
                     });
-                    let name_ok = !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                    if !name_ok {
+                    if !self.name_ok() {
                         ui.colored_label(p.bad, "Use only letters, numbers, - and _ (it becomes the folder and the ensure name).");
                     }
-                    let ready = name_ok && !self.selected.is_empty();
-                    // Hundreds of resources mean thousands of files to compare: check on a worker thread.
-                    if self.checking.is_some() {
-                        ui.horizontal(|ui| {
+                    let ready = self.ready();
+                    // The check starts by itself a moment after any change; the button is for the impatient.
+                    let mut check_now = false;
+                    ui.horizontal(|ui| {
+                        let idle = self.checking.is_none();
+                        check_now = ui.add_enabled(ready && idle, egui::Button::new(icons::label(icons::CHECK, "Check pack"))).on_disabled_hover_text("Pick at least one resource and a valid name").clicked();
+                        if !idle {
                             ui.spinner();
                             ui.label(format!("Checking {} resources…", self.selected.len()));
-                        });
-                    } else if ui.add_enabled(ready, egui::Button::new("🔍 Check pack")).on_disabled_hover_text("Pick at least one resource and a valid name").clicked() {
-                        let sel: Vec<usize> = self.selected.iter().copied().collect();
-                        let (data, name, split) = (Arc::clone(data), self.name.clone(), self.split);
-                        let (tx, rx) = channel();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || {
-                            let set = pack::plan(&data.ws, &sel, &name, split);
-                            let bytes = set.packs.iter().map(pack_bytes).collect();
-                            let _ = tx.send((set, bytes));
-                            ctx.request_repaint();
-                        });
-                        self.checking = Some(rx);
-                        self.plan = None;
-                        self.result = None;
+                        }
+                    });
+                    if check_now {
+                        self.start_check(data, ui.ctx());
+                    }
+                    if self.selected.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(theme::muted(icons::label(icons::SELECT_ALL, "Tick resources on the left to see what the pack will contain.")));
                     }
                     if let Some(set) = &self.plan {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Will write").strong());
                         for (i, pk) in set.packs.iter().enumerate() {
                             let what = if pk.cars.is_empty() { "engine sounds".to_string() } else { format!("{} car{}", pk.cars.len(), if pk.cars.len() == 1 { "" } else { "s" }) };
-                            ui.label(format!("📁 {}  ·  {what}  ·  {}", pk.name, self.plan_bytes.get(i).map(|&b| mb(b)).unwrap_or_default()));
+                            ui.label(theme::tech(format!("{}  ·  {what}  ·  {}", icons::label(icons::FOLDER, &pk.name), self.plan_bytes.get(i).map(|&b| mb(b)).unwrap_or_default())));
                         }
                         if !set.issues.iter().any(|i| i.level != Level::Info) {
-                            ui.colored_label(p.good, "✔ No conflicts found");
+                            ui.colored_label(p.good, icons::label(icons::OK, "No conflicts found"));
                         }
                         // Errors first; notes (nothing changes in game) folded away, there can be hundreds.
                         let line = |ui: &mut Ui, is: &PackIssue| {
@@ -260,7 +304,7 @@ impl PackPage {
                         }
                         let notes: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level == Level::Info).collect();
                         if !notes.is_empty() {
-                            ui.collapsing(format!("ℹ {} note{}", notes.len(), if notes.len() == 1 { "" } else { "s" }), |ui| {
+                            ui.collapsing(icons::label(icons::INFO, &format!("{} note{}", notes.len(), if notes.len() == 1 { "" } else { "s" })), |ui| {
                                 for is in notes {
                                     line(ui, is);
                                 }
@@ -275,7 +319,7 @@ impl PackPage {
                     let has_errors = self.plan.as_ref().is_some_and(|s| s.has_errors());
                     let can_build = self.plan.is_some() && !has_errors && self.building.is_none();
                     let why = if has_errors { "Fix the errors above first" } else { "Check the pack first" };
-                    if theme::big_accent_button(ui, "▶  Build pack…", can_build).on_disabled_hover_text(why).clicked()
+                    if theme::big_accent_button(ui, &icons::label(icons::RUN, "Build pack…"), can_build).on_disabled_hover_text(why).clicked()
                         && let Some(parent) = rfd::FileDialog::new().set_title("Where should the new pack folders go?").pick_folder()
                     {
                         self.build_into(parent, ui.ctx());
@@ -285,11 +329,32 @@ impl PackPage {
                             ui.spinner();
                             ui.label("Writing…");
                         });
+                    } else if self.result.is_none() {
+                        // In words: why Build is (not) available yet.
+                        let problems = self.plan.as_ref().map(|s| s.issues.iter().filter(|i| i.level == Level::Error).count().max(has_errors as usize)).unwrap_or(0);
+                        let (text, color) = if self.selected.is_empty() {
+                            ("Tick resources on the left first".to_string(), p.muted)
+                        } else if !self.name_ok() {
+                            ("Fix the pack name first".to_string(), p.bad)
+                        } else if has_errors {
+                            (format!("Fix {problems} problem{} first", if problems == 1 { "" } else { "s" }), p.bad)
+                        } else if self.plan.is_some() {
+                            ("Ready to build".to_string(), p.good)
+                        } else {
+                            ("Checking…".to_string(), p.muted)
+                        };
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if self.plan.is_none() && self.ready() {
+                                ui.spinner();
+                            }
+                            ui.label(RichText::new(text).color(color));
+                        });
                     }
                     match &self.result {
                         Some(Ok(paths)) => {
                             let parent = paths.first().and_then(|d| d.parent()).map(|d| d.display().to_string()).unwrap_or_default();
-                            ui.colored_label(p.good, format!("✔ Pack written to {parent}"));
+                            ui.colored_label(p.good, icons::label(icons::OK, &format!("Pack written to {parent}")));
                             ui.label("Add these to server.cfg, and remove the ensure lines of the resources you packed:");
                             let names: Vec<String> = match &self.plan {
                                 Some(set) => ensure_order(set).iter().map(|n| format!("ensure {n}")).collect(),
@@ -297,11 +362,16 @@ impl PackPage {
                             };
                             let mut text = names.join("\n");
                             ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_rows(names.len().min(8)).desired_width(f32::INFINITY));
-                            if let Some(dir) = paths.first().and_then(|d| d.parent())
-                                && ui.button("📂 Open folder").clicked()
-                            {
-                                crate::show_in_explorer(dir);
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(icons::label(icons::COPY, "Copy")).on_hover_text("Copy these lines to paste into server.cfg").clicked() {
+                                    ui.ctx().copy_text(text.clone());
+                                }
+                                if let Some(dir) = paths.first().and_then(|d| d.parent())
+                                    && ui.button(icons::label(icons::OPEN_FOLDER, "Open folder")).clicked()
+                                {
+                                    crate::show_in_explorer(dir);
+                                }
+                            });
                         }
                         Some(Err(e)) => {
                             ui.colored_label(level_style(Level::Error).1, format!("Couldn't write the pack: {e}"));
@@ -312,14 +382,13 @@ impl PackPage {
 
                 if advanced && let Some(set) = &self.plan {
                     ui.add_space(10.0);
-                    theme::card(ui, |ui| {
-                        theme::section(ui, None, "Details");
+                    theme::adv_card(ui, "Details", |ui| {
                         for pk in &set.packs {
-                            ui.collapsing(format!("{}: generated fxmanifest.lua", pk.name), |ui| {
+                            ui.collapsing(theme::tech(format!("{}: generated fxmanifest.lua", pk.name)), |ui| {
                                 let mut t = pk.manifest.as_str();
                                 ui.add(egui::TextEdit::multiline(&mut t).code_editor().desired_width(f32::INFINITY));
                             });
-                            ui.collapsing(format!("{}: files to copy", pk.name), |ui| {
+                            ui.collapsing(theme::tech(format!("{}: files to copy", pk.name)), |ui| {
                                 let h = ui.text_style_height(&egui::TextStyle::Small);
                                 egui::ScrollArea::both().id_salt(&pk.name).max_height(400.0).show_rows(ui, h, pk.copies.len(), |ui, range| {
                                     for c in &pk.copies[range] {
@@ -332,5 +401,18 @@ impl PackPage {
                 }
             });
         });
+        if let Some(due) = self.due {
+            if !self.ready() {
+                self.due = None;
+            } else if self.checking.is_none() {
+                let now = Instant::now();
+                if now >= due {
+                    self.start_check(data, ui.ctx());
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(due - now);
+                }
+            }
+        }
     }
 }

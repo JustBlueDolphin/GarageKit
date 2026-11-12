@@ -741,6 +741,56 @@ fn pack_select_check_and_build() {
 }
 
 #[test]
+fn pack_checks_by_itself_after_the_ticks() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "Packs");
+    assert_has(&h, "Tick resources on the left first");
+    assert!(!has(&h, "Ready to build"));
+    for name in ["broken", "missing"] {
+        checkbox(&h, name)[0].click();
+        settle(&mut h);
+    }
+    assert!(h.state().pack.plan.is_none(), "not checked yet, the ticks only just changed");
+    // No click on Check pack: the plan shows up on its own.
+    wait(&mut h, "the automatic pack check", |a| a.pack.plan.is_some());
+    assert_has(&h, "Will write");
+    assert!(has(&h, "Ready to build") || has(&h, "problem"), "the Build state is spelled out");
+    // A change while the plan is showing starts over, and an invalid name doesn't check.
+    h.state_mut().pack.name = "bad name".into();
+    checkbox(&h, "missing")[0].click();
+    settle(&mut h);
+    assert!(h.state().pack.plan.is_none() && h.state().pack.checking.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    settle(&mut h);
+    assert!(h.state().pack.plan.is_none() && h.state().pack.checking.is_none(), "no automatic check for a bad name");
+    assert_has(&h, "Fix the pack name first");
+}
+
+#[test]
+fn pack_copy_button_after_a_build() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "Packs");
+    let (a, b) = (ws(&h).resources.iter().position(|r| r.name == "broken").unwrap(), ws(&h).resources.iter().position(|r| r.name == "missing").unwrap());
+    h.state_mut().pack.selected.extend([a, b]);
+    h.state_mut().pack.name = "gk_copy_pack".into();
+    settle(&mut h);
+    assert!(!has(&h, "Copy"), "nothing built yet");
+    check_pack(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().pack.build_into(f.work.clone(), &ctx);
+    wait(&mut h, "the pack build", |a| a.pack.building.is_none());
+    assert!(matches!(&h.state().pack.result, Some(Ok(_))));
+    assert_has(&h, "Copy");
+    click(&mut h, "Copy");
+}
+
+#[test]
 fn pack_escrowed_resources_cannot_be_ticked() {
     let _s = serial();
     let f = fixture();
@@ -1185,7 +1235,7 @@ fn every_page_at_the_minimum_window_size() {
 
         click(&mut h, "Packs");
         snapshot(&mut h, &format!("small_pack_{mode}"));
-        check(&mut h, "packs", &["Check pack", "Build pack…", "Clear"]);
+        check(&mut h, "packs", &["Check pack", "Build pack…", "Select all", "Clear"]);
 
         click(&mut h, "Liveries");
         if f.liveries {
