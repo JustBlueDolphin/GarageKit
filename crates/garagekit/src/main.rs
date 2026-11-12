@@ -258,14 +258,26 @@ fn decode_thumbs(path: &Path) -> Vec<(String, egui::ColorImage)> {
         .filter_map(|t| {
             let (w, h, px) = decode_rgba(&res, t, pick_mip(t, 256)).ok()?;
             // A texture without mipmaps has only its full size (up to 8192): shrink it for the thumbnail.
-            let mut img = image::RgbaImage::from_raw(w, h, px)?;
-            if w.max(h) > 256 {
-                let s = 256.0 / w.max(h) as f32;
-                img = image::imageops::thumbnail(&img, ((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1));
-            }
-            Some((t.name_or_empty().to_string(), egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())))
+            let (tw, th, px) = shrink_rgba(w as usize, h as usize, &px, 256);
+            Some((t.name_or_empty().to_string(), egui::ColorImage::from_rgba_unmultiplied([tw, th], &px)))
         })
         .collect()
+}
+
+/// Nearest-pixel shrink of RGBA pixels so the longest side is at most `max` (a thumbnail).
+fn shrink_rgba(w: usize, h: usize, px: &[u8], max: usize) -> (usize, usize, Vec<u8>) {
+    if w.max(h) <= max {
+        return (w, h, px.to_vec());
+    }
+    let (tw, th) = ((w * max / w.max(h)).max(1), (h * max / w.max(h)).max(1));
+    let mut out = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let i = ((y * h / th) * w + x * w / tw) * 4;
+            out.extend_from_slice(&px[i..i + 4]);
+        }
+    }
+    (tw, th, out)
 }
 
 impl eframe::App for App {
@@ -1690,5 +1702,9 @@ mod tests {
         assert_eq!(mb(1536), "2 KB");
         assert_eq!(pretty_enum("VC_SPORT_CLASSIC", "VC_"), "Sport classic");
         assert_eq!(mod_type_name("VMT_SPOILER"), "Spoiler");
+        // 4x2 → 2x1 keeps the top-left of each 2x2 block.
+        let px: Vec<u8> = (0..8u8).flat_map(|i| [i, 0, 0, 255]).collect();
+        assert_eq!(shrink_rgba(4, 2, &px, 2), (2, 1, vec![0, 0, 0, 255, 2, 0, 0, 255]));
+        assert_eq!(shrink_rgba(2, 2, &px[..16], 256).0, 2);
     }
 }
