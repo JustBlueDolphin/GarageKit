@@ -103,7 +103,7 @@ pub struct ConflictsPage {
 
 impl ConflictsPage {
     /// Returns the index into `ws.vehicles` of a car clicked in a finding's sources.
-    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict]) -> Option<usize> {
+    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], _advanced: bool) -> Option<usize> {
         let mut open_car = None;
         theme::card(ui, |ui| {
             theme::section(ui, None, "Conflicts across resources");

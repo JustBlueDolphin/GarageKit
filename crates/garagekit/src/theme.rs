@@ -1,6 +1,7 @@
-//! The YFT Livery Maker look: its palette, Segoe UI, rounded cards, numbered steps, accent
-//! buttons, switches and segmented controls. Advanced mode swaps the orange accent for violet,
-//! tightens the spacing and squares the corners, so it's clear at a glance which mode is on.
+//! The "Pitlane, One Signal" look: warm graphite (or ivory) surfaces, Segoe UI, and exactly one
+//! filled accent button per screen, on the next thing to do. Everything else is quiet: a selected
+//! tab, chip or car is a grey fill, never a coloured one. Advanced mode swaps the coral accent for
+//! violet, tightens the spacing and squares the corners, so it's clear at a glance which mode is on.
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Vec2};
 use std::sync::Arc;
@@ -17,10 +18,13 @@ pub struct Palette {
     pub muted: Color32,
     pub faint: Color32,
     pub accent: Color32,
+    /// Text and icons on an accent fill.
+    pub on_accent: Color32,
     pub good: Color32,
     pub warn: Color32,
     pub bad: Color32,
     pub info: Color32,
+    /// A selected tab, chip, car or row: grey, so the accent stays the one signal.
     pub selection: Color32,
     pub grid: Color32,
 }
@@ -30,46 +34,48 @@ const fn hex(rgb: u32) -> Color32 {
 }
 
 pub const DARK: Palette = Palette {
-    window: hex(0x0E1014),
-    header: hex(0x0A0C0F),
-    card: hex(0x161920),
-    input: hex(0x1E222A),
-    input_hover: hex(0x262B35),
-    border: hex(0x2A2F39),
-    text: hex(0xE8EAEE),
-    muted: hex(0x99A1AE),
-    faint: hex(0x5D6471),
-    accent: hex(0xF0533A),
-    good: hex(0x43D18D),
-    warn: hex(0xF4B04A),
-    bad: hex(0xFF6B6B),
-    info: hex(0x6FA8FF),
-    selection: hex(0x352321),
-    grid: hex(0x1A1D24),
+    window: hex(0x151918),
+    header: hex(0x191E1B),
+    card: hex(0x1D2220),
+    input: hex(0x232826),
+    input_hover: hex(0x2C302E),
+    border: hex(0x3C453E),
+    text: hex(0xF2F2EC),
+    muted: hex(0xB3BDB2),
+    faint: hex(0x7E887F),
+    accent: hex(0xFF795D),
+    on_accent: hex(0x28150D),
+    good: hex(0xA9C8A5),
+    warn: hex(0xF2C16D),
+    bad: hex(0xFF9188),
+    info: hex(0x9CC0EA),
+    selection: hex(0x2C302E),
+    grid: hex(0x1A1F1D),
 };
 
 pub const LIGHT: Palette = Palette {
-    window: hex(0xF2F3F6),
-    header: hex(0xFFFFFF),
-    card: hex(0xFFFFFF),
-    input: hex(0xF4F5F8),
-    input_hover: hex(0xEBEDF1),
-    border: hex(0xDCDFE5),
-    text: hex(0x1A1D23),
-    muted: hex(0x5D6472),
-    faint: hex(0x9AA1AD),
-    accent: hex(0xE2482C),
-    good: hex(0x13864A),
-    warn: hex(0xB25A06),
-    bad: hex(0xC0392B),
-    info: hex(0x2563C9),
-    selection: hex(0xFFEAE4),
-    grid: hex(0xF6F7F9),
+    window: hex(0xF5F4EF),
+    header: hex(0xFFFEFA),
+    card: hex(0xFFFEFA),
+    input: hex(0xF0EFE9),
+    input_hover: hex(0xE9EAE5),
+    border: hex(0xC9CEC3),
+    text: hex(0x222B23),
+    muted: hex(0x566252),
+    faint: hex(0x8C9488),
+    accent: hex(0xB93C24),
+    on_accent: hex(0xFFFAF5),
+    good: hex(0x3B6433),
+    warn: hex(0x805000),
+    bad: hex(0xAD302B),
+    info: hex(0x2D5E9E),
+    selection: hex(0xE9EAE5),
+    grid: hex(0xF8F7F2),
 };
 
-/// Advanced mode: violet instead of orange, and a violet-tinted header.
-pub const DARK_ADV: Palette = Palette { header: hex(0x100E1A), accent: hex(0x8B7CF6), selection: hex(0x2A2546), ..DARK };
-pub const LIGHT_ADV: Palette = Palette { header: hex(0xFAF8FF), accent: hex(0x6D4AE0), selection: hex(0xECE7FF), ..LIGHT };
+/// Advanced mode: violet instead of coral, and a violet-tinted header.
+pub const DARK_ADV: Palette = Palette { header: hex(0x1B1A24), accent: hex(0xB5A3FF), on_accent: hex(0x22183E), ..DARK };
+pub const LIGHT_ADV: Palette = Palette { header: hex(0xFAF8FF), accent: hex(0x5B3FD0), on_accent: hex(0xFFFFFF), ..LIGHT };
 
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 static ADVANCED: AtomicBool = AtomicBool::new(false);
@@ -143,14 +149,14 @@ fn apply_style(ctx: &egui::Context) {
         ctx.style_mut_of(theme, |s| {
             s.text_styles = [
                 (TextStyle::Small, FontId::proportional(12.0)),
-                (TextStyle::Body, FontId::proportional(14.0)),
-                (TextStyle::Button, semibold(14.0)),
-                (TextStyle::Heading, semibold(20.0)),
+                (TextStyle::Body, FontId::proportional(13.5)),
+                (TextStyle::Button, FontId::proportional(13.5)),
+                (TextStyle::Heading, semibold(16.0)),
                 (TextStyle::Monospace, FontId::monospace(12.5)),
             ]
             .into();
             s.spacing.item_spacing = if adv { Vec2::new(6.0, 3.0) } else { Vec2::new(8.0, 6.0) };
-            s.spacing.button_padding = if adv { Vec2::new(10.0, 3.0) } else { Vec2::new(12.0, 5.0) };
+            s.spacing.button_padding = if adv { Vec2::new(9.0, 3.0) } else { Vec2::new(11.0, 5.0) };
             s.spacing.interact_size.y = if adv { 24.0 } else { 28.0 };
             let v = &mut s.visuals;
             v.dark_mode = theme == Theme::Dark;
@@ -167,16 +173,16 @@ fn apply_style(ctx: &egui::Context) {
             v.error_fg_color = p.bad;
             v.weak_text_color = Some(p.muted);
             v.selection.bg_fill = p.selection;
-            v.selection.stroke = Stroke::new(1.0, p.accent);
+            v.selection.stroke = Stroke::new(1.0, p.text);
             let w = &mut v.widgets;
             w.noninteractive.bg_fill = p.card;
             w.noninteractive.weak_bg_fill = p.card;
             w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
             w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
             for (wv, fill, stroke) in [
-                (&mut w.inactive, p.input, p.border),
+                (&mut w.inactive, p.card, p.border),
                 (&mut w.hovered, p.input_hover, p.faint),
-                (&mut w.active, p.input_hover, p.accent),
+                (&mut w.active, p.input_hover, p.muted),
                 (&mut w.open, p.input, p.border),
             ] {
                 wv.bg_fill = fill;
@@ -192,16 +198,16 @@ fn apply_style(ctx: &egui::Context) {
 
 /// Corners of cards and tiles: round in Simple mode, squarer in Advanced.
 pub fn card_radius() -> u8 {
-    if advanced() { 5 } else { 10 }
+    if advanced() { 3 } else { 8 }
 }
 
 /// Corners of buttons and fields.
 pub fn widget_radius() -> u8 {
-    if advanced() { 4 } else { 7 }
+    if advanced() { 2 } else { 6 }
 }
 
 fn card_margin() -> i8 {
-    if advanced() { 12 } else { 16 }
+    if advanced() { 10 } else { 14 }
 }
 
 /// A rounded surface that groups one step of the UI.
@@ -269,8 +275,8 @@ pub fn section(ui: &mut Ui, step: Option<u8>, title: &str) {
     ui.horizontal(|ui| {
         if let Some(n) = step {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 11.0, p.accent);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, n.to_string(), semibold(12.0), Color32::WHITE);
+            ui.painter().circle_stroke(rect.center(), 10.5, Stroke::new(1.5, p.accent));
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, n.to_string(), semibold(12.0), p.accent);
             ui.add_space(2.0);
         }
         ui.label(RichText::new(title).font(semibold(16.0)).color(p.text));
@@ -289,14 +295,14 @@ pub fn muted(text: impl Into<String>) -> RichText {
 
 pub fn accent_button(ui: &mut Ui, text: &str) -> Response {
     let p = pal();
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::NONE).corner_radius(widget_radius()))
+    ui.add(egui::Button::new(RichText::new(text).font(semibold(13.5)).color(p.on_accent)).fill(p.accent).stroke(Stroke::NONE).corner_radius(widget_radius()))
 }
 
 /// The wide "Make liveries" style button.
 pub fn big_accent_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let p = pal();
     let fill = if enabled { p.accent } else { p.input };
-    let color = if enabled { Color32::WHITE } else { p.faint };
+    let color = if enabled { p.on_accent } else { p.faint };
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(text).font(semibold(16.0)).color(color))
@@ -322,7 +328,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let stroke = if *on { Stroke::NONE } else { Stroke::new(1.0, p.border) };
     ui.painter().rect(rect, r, fill, stroke, egui::StrokeKind::Inside);
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 4.0, if *on { Color32::WHITE } else { p.muted });
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 4.0, if *on { p.on_accent } else { p.muted });
     resp
 }
 
@@ -340,7 +346,7 @@ pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     .inner
 }
 
-/// Joined buttons where the chosen one is filled with the accent ("Dark | Light", "New folder | Into resource").
+/// Joined buttons where the chosen one gets the grey selection fill ("New folder | Into resource").
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let p = pal();
     let mut changed = false;
@@ -349,8 +355,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         ui.horizontal(|ui| {
             for (v, label) in options {
                 let on = *value == *v;
-                let text = RichText::new(*label).color(if on { Color32::WHITE } else { p.muted });
-                let b = egui::Button::new(text).fill(if on { p.accent } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(widget_radius().saturating_sub(1));
+                let text = if on { RichText::new(*label).font(semibold(13.5)).color(p.text) } else { RichText::new(*label).color(p.muted) };
+                let b = egui::Button::new(text).fill(if on { p.input_hover } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(widget_radius().saturating_sub(1));
                 if ui.add(b).clicked() && !on {
                     *value = *v;
                     changed = true;
@@ -371,16 +377,76 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
         .response
 }
 
-/// The app mark: a dark rounded tile with three racing stripes.
+/// The app mark: a rounded tile with three racing stripes in the current accent.
 pub fn logo(ui: &mut Ui, size: f32) {
+    let p = pal();
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, size * 0.22, hex(0x1E222A));
+    painter.rect(rect, size * 0.22, p.input, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let s = size;
-    for (i, c) in [hex(0xF0533A), hex(0xF4B04A), hex(0xFF6A51)].into_iter().enumerate() {
+    for (i, c) in [p.accent, p.warn, p.accent.gamma_multiply(0.7)].into_iter().enumerate() {
         let o = (i as f32 - 1.0) * s * 0.2;
-        let a = egui::pos2(rect.left() + s * 0.2 + o, rect.bottom() - s * 0.15);
-        let b = egui::pos2(rect.left() + s * 0.8 + o, rect.top() + s * 0.15);
-        painter.line_segment([a, b], Stroke::new(s * 0.09, c));
+        let a = egui::pos2(rect.left() + s * 0.2 + o, rect.bottom() - s * 0.18);
+        let b = egui::pos2(rect.left() + s * 0.8 + o, rect.top() + s * 0.18);
+        painter.line_segment([a, b], Stroke::new(s * 0.08, c));
     }
+}
+
+/// Page tabs: the chosen one has the grey fill and a 2 px accent line under it.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let p = pal();
+    let mut changed = false;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for (v, label) in options {
+        let on = *value == *v;
+        let text = if on { RichText::new(*label).font(semibold(13.5)).color(p.text) } else { RichText::new(*label).color(p.muted) };
+        let b = egui::Button::new(text).fill(if on { p.selection } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(widget_radius()).min_size(Vec2::new(0.0, 30.0));
+        let r = ui.add(b);
+        if on {
+            let b = r.rect;
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(b.left() + 2.0, b.bottom() - 2.0), egui::pos2(b.right() - 2.0, b.bottom())), 0.0, p.accent);
+        }
+        if r.clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A filter chip: outlined and sized to its text, so big counts ("12,480 warnings") never crowd
+/// the icon; the chosen one is the grey fill with bold text.
+pub fn chip(ui: &mut Ui, on: bool, text: &str) -> Response {
+    let p = pal();
+    let label = if on { RichText::new(text).font(semibold(13.0)).color(p.text) } else { RichText::new(text).size(13.0).color(p.muted) };
+    let b = egui::Button::new(label).fill(if on { p.selection } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, p.border)).corner_radius(widget_radius()).min_size(Vec2::new(0.0, 26.0));
+    ui.add(b)
+}
+
+/// A thin bar of coloured parts, e.g. the garage health (fine / warnings / errors).
+pub fn stacked_bar(ui: &mut Ui, width: f32, parts: &[(f32, Color32)]) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 5.0), Sense::hover());
+    let total: f32 = parts.iter().map(|(n, _)| n).sum();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.5, pal().input_hover);
+    if total > 0.0 {
+        let mut x = rect.left();
+        for (n, c) in parts.iter().filter(|(n, _)| *n > 0.0) {
+            // Every non-empty part shows, however small.
+            let w = (rect.width() * n / total).max(3.0);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2((x + w).min(rect.right()), rect.bottom())), 1.5, *c);
+            x += w + 2.0;
+        }
+    }
+    resp
+}
+
+/// A small number in an outlined box, e.g. the count next to the Conflicts tab.
+pub fn count_box(ui: &mut Ui, n: usize, color: Color32) -> Response {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, pal().border))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(5, 0))
+        .show(ui, |ui| ui.label(RichText::new(n.to_string()).font(semibold(11.5)).color(color)))
+        .response
 }

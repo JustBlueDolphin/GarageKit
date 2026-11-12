@@ -399,7 +399,7 @@ impl eframe::App for App {
             }
             Page::Packs => self.pack.show(ui, &data, self.advanced),
             Page::Conflicts => {
-                if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts) {
+                if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts, self.advanced) {
                     self.page = Page::Home;
                     self.selected = Some(car);
                     self.back = Some(Page::Conflicts);
