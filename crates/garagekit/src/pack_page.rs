@@ -49,6 +49,15 @@ fn ensure_order(set: &PackSet) -> Vec<&str> {
 }
 
 impl PackPage {
+    /// Ticks one resource (from a car page's "Add to a pack"); the old check no longer applies.
+    pub(crate) fn add_resource(&mut self, res: usize) {
+        if self.selected.insert(res) {
+            self.plan = None;
+            self.checking = None;
+            self.result = None;
+        }
+    }
+
     /// Writes the checked set into `parent/<pack name>...` on a worker thread.
     pub(crate) fn build_into(&mut self, parent: PathBuf, ctx: &egui::Context) {
         let Some(set) = self.plan.clone() else { return };

@@ -13,6 +13,7 @@ rfd = "0.18.0"
 garagekit-meta = { version = "0.1.2", path = "../garagekit-meta" }
 garagekit-livery = { path = "../garagekit-livery" }
 rayon = "1.12.0"
+egui_material_icons = { version = "0.9.0", default-features = false, features = ["outline"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu", "snapshot"] }

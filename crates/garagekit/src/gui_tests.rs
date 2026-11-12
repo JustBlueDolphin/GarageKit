@@ -217,15 +217,25 @@ fn text_of(n: &Node) -> Option<String> {
     a.label().or_else(|| (a.role() != egui::accesskit::Role::TextRun).then(|| a.value()).flatten())
 }
 
-/// The widget showing exactly `text` (a button's label, or a label's / combo box's value).
+/// A label without its icons: tests name widgets by their words ("Open folder…").
+fn plain(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !icons::is_icon(*c)).collect();
+    // Leading symbols too (a check mark or a plus), so a label reads as its words.
+    s.trim_start_matches(|c: char| !c.is_alphanumeric() && !"(\"'[".contains(c)).trim().to_string()
+}
+
+/// The widget showing exactly `text`, icons aside (a button's label, or a label's / combo box's value).
 #[track_caller]
 fn find<'a>(h: &'a H, text: &'a str) -> Node<'a> {
+    let same = move |s: &str| s == text || plain(s) == text;
     // A tab button and a heading can share a text: prefer the control.
-    let labelled: Vec<Node<'a>> = h.query_all_by_label(text).collect();
+    let labelled: Vec<Node<'a>> = h.query_all_by(move |n| n.label().is_some_and(|l| same(&l))).collect();
     if let Some(n) = labelled.iter().find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label).or(labelled.first()) {
         return *n;
     }
-    h.query_all_by(move |n| n.label().is_none() && n.role() != egui::accesskit::Role::TextRun && n.value().as_deref() == Some(text)).next().unwrap_or_else(|| panic!("nothing shows {text:?}"))
+    h.query_all_by(move |n| n.label().is_none() && n.role() != egui::accesskit::Role::TextRun && n.value().as_deref().is_some_and(same))
+        .next()
+        .unwrap_or_else(|| panic!("nothing shows {text:?}"))
 }
 
 /// Scrolls `text` into view, then clicks it like a user would.
@@ -250,7 +260,7 @@ fn retype(h: &mut H, field: for<'a> fn(&'a H) -> Node<'a>, text: &str) {
 }
 
 fn has(h: &H, text: &str) -> bool {
-    labels(h).iter().any(|l| l.contains(text))
+    labels(h).iter().any(|l| l.contains(text) || plain(l).contains(text))
 }
 
 #[track_caller]
@@ -272,7 +282,7 @@ fn car_count_line(h: &H) -> String {
 
 /// The button's accessible node is disabled.
 fn disabled(h: &H, label: &str) -> bool {
-    h.get_by_label(label).accesskit_node().is_disabled()
+    find(h, label).accesskit_node().is_disabled()
 }
 
 #[derive(Debug)]
@@ -299,7 +309,7 @@ fn drop_files(h: &mut H, pos: Option<egui::Pos2>, files: &[PathBuf]) {
 }
 
 fn go_liveries(h: &mut H) {
-    click(h, "🎨 Liveries");
+    click(h, "Liveries");
     wait(h, "the livery car scan", |a| a.livery.cars.is_some());
 }
 
@@ -334,8 +344,8 @@ fn startup_without_folder_asks_for_one() {
     let mut h = harness([1280.0, 800.0]);
     h.run_steps(3);
     assert!(h.state().folder.is_none() && h.state().data.is_none() && h.state().loading.is_none());
-    assert_has(&h, "Open a folder to start");
-    assert_has(&h, "📂  Open folder…");
+    assert_has(&h, "Open your server's resources folder");
+    assert_has(&h, "Open folder…");
     assert!(h.state().dark, "dark is the default, nothing was read from app.ron");
     assert!(!h.state().advanced);
 }
@@ -348,14 +358,14 @@ fn loading_shows_spinner_then_the_cars() {
     open(&mut h, &f.root);
     h.step();
     if h.state().data.is_none() {
-        assert_has(&h, "Reading every resource, meta and stream file…");
+        assert_has(&h, "Finding your cars in");
     }
     wait(&mut h, "the folder scan", |a| a.data.is_some());
     let n = ws(&h).vehicles.len();
     assert_eq!(n, 5 + f.liveries as usize, "alpha ×2, lockd, brokn, ghost (+ gstbulgts1)");
     assert_eq!(car_count_line(&h), format!("{n} of {n} cars"));
     assert_has(&h, "Alpha Sprint");
-    assert_has(&h, &f.root.display().to_string());
+    assert_has(&h, &f.root.file_name().unwrap().to_string_lossy());
 }
 
 #[test]
@@ -374,7 +384,7 @@ fn reload_resets_pack_and_livery_state() {
         a.livery.new_folder = false;
     }
     settle(&mut h);
-    click(&mut h, "⟳ Reload");
+    click(&mut h, "Reload");
     assert!(h.state().data.is_none() && h.state().loading.is_some(), "reload starts a fresh scan");
     assert!(h.state().pack.selected.is_empty() && h.state().pack.name == "my_car_pack");
     assert!(h.state().livery.out_dir.is_empty() && h.state().livery.new_folder && h.state().livery.cars.is_none());
@@ -401,7 +411,7 @@ fn search_matches_name_spawn_make_and_resource() {
     // And through the real text field.
     h.state_mut().search.clear();
     settle(&mut h);
-    let field = h.get_by(|n| n.placeholder().is_some_and(|p| p.starts_with("🔍 Search")));
+    let field = h.get_by(|n| n.placeholder().is_some_and(|p| p.starts_with(&icons::label(icons::SEARCH, "Search"))));
     field.focus();
     field.type_text("ghost");
     settle(&mut h);
@@ -424,14 +434,14 @@ fn filters_count_problems_and_locked_cars() {
     assert_eq!(locked, 1, "only lockd has an escrowed model");
     assert!(problems >= 3, "broken, missing and the duplicates have problems ({problems})");
 
-    click(&mut h, "⚠ Problems");
+    click(&mut h, "Problems");
     assert!(h.state().filter == Filter::Problems);
     assert_eq!(car_count_line(&h), format!("{problems} of {n} cars"));
     assert!(has(&h, "Broken Box") && has(&h, "Ghost Rider"));
 
-    click(&mut h, "🔒 Locked");
+    click(&mut h, "Locked");
     assert_eq!(car_count_line(&h), format!("1 of {n} cars"));
-    assert_has(&h, "🔒 Locked Racer");
+    assert_has(&h, "Locked Racer");
     assert!(!has(&h, "Ghost Rider"));
 
     // Filter and search combine.
@@ -501,7 +511,7 @@ fn clicking_a_car_selects_it_and_duplicates_are_told_apart() {
     // Both copies are flagged as duplicates on the car page.
     assert!(h.state().data.as_ref().unwrap().issues[i].iter().any(|i| i.level != Level::Info), "duplicate copy has a problem");
 
-    click(&mut h, "🏠 Overview");
+    click(&mut h, "Overview");
     assert_eq!(h.state().selected, None);
     assert_has(&h, "Resources");
 }
@@ -540,8 +550,8 @@ fn every_tab_renders_for_every_kind_of_car() {
     };
     expect(&mut h, "lockd", Tab::Model, "encrypted with FiveM Asset Escrow");
     expect(&mut h, "lockd", Tab::Summary, "Yes, model files can't be opened");
-    expect(&mut h, "lockd", Tab::Files, "🔒 locked");
-    expect(&mut h, "lockd", Tab::Mods, "🔒 locked");
+    expect(&mut h, "lockd", Tab::Files, "locked");
+    expect(&mut h, "lockd", Tab::Mods, "locked");
     expect(&mut h, "ghost", Tab::Model, "Not found.");
     expect(&mut h, "ghost", Tab::Textures, "Not found.");
     expect(&mut h, "ghost", Tab::Mods, "This car has no mod shop parts.");
@@ -597,14 +607,20 @@ fn health_card_matches_the_checks() {
         h.state_mut().selected = Some(i);
         settle(&mut h);
         let errors = issues.iter().filter(|i| i.level == Level::Error).count();
-        let title = match (errors, issues.len()) {
+        let real = issues.iter().filter(|i| i.level != Level::Info).count();
+        let title = match (errors, real) {
             (_, 0) => "Health".to_string(),
-            (0, n) => format!("Health · {n} note{}", if n == 1 { "" } else { "s" }),
+            (0, n) => format!("Health · {n} warning{}", if n == 1 { "" } else { "s" }),
             (e, _) => format!("Health · {e} problem{} to fix", if e == 1 { "" } else { "s" }),
         };
-        assert!(labels(&h).contains(&title), "car {i}: {title:?}");
-        for is in issues {
+        assert!(labels(&h).iter().any(|l| plain(l) == title), "car {i}: {title:?}");
+        // Errors and warnings are listed; notes fold into "N notes" (open when there's nothing else).
+        for is in issues.iter().filter(|is| is.level != Level::Info || real == 0) {
             assert!(labels(&h).contains(&is.text), "car {i}: issue {:?} shown", is.text);
+        }
+        let notes = issues.len() - real;
+        if notes > 0 {
+            assert_has(&h, &format!("{notes} note"));
         }
         if issues.is_empty() {
             assert_has(&h, "No problems found");
@@ -626,8 +642,9 @@ fn overview_tiles_and_resource_table_match_the_workspace() {
     let ws = &data.ws;
     let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
     let l = labels(&h);
+    // A tile is its number followed by what it counts.
     let tile = |what: &str| -> String {
-        let at = l.iter().position(|x| x == what).unwrap_or_else(|| panic!("tile {what:?}"));
+        let at = (1..l.len()).find(|&at| l[at] == what && l[at - 1].parse::<usize>().is_ok()).unwrap_or_else(|| panic!("tile {what:?}"));
         l[at - 1].clone()
     };
     assert_eq!(tile("cars"), ws.vehicles.len().to_string());
@@ -643,13 +660,13 @@ fn overview_tiles_and_resource_table_match_the_workspace() {
         assert!(found, "row for {} ({cars} cars, {})", r.name, mb(r.total_bytes));
     }
     let locked = ws.resources.iter().find(|r| r.name == "locked").unwrap();
-    assert!(l.contains(&format!("🔒 {}", locked.escrowed_files().count())));
+    assert!(l.contains(&icons::label(icons::LOCKED, &locked.escrowed_files().count().to_string())));
 }
 
 // ---------- pack page ----------
 
 fn checkbox<'a>(h: &'a H, starts: &'a str) -> Vec<Node<'a>> {
-    h.query_all_by(move |n| n.role() == egui::accesskit::Role::CheckBox && n.label().is_some_and(|l| l.starts_with(starts))).collect()
+    h.query_all_by(move |n| n.role() == egui::accesskit::Role::CheckBox && n.label().is_some_and(|l| plain(&l).starts_with(starts))).collect()
 }
 
 #[test]
@@ -658,11 +675,11 @@ fn pack_select_check_and_build() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
-    assert!(h.state().packing);
+    click(&mut h, "Packs");
+    assert_eq!(h.state().page, Page::Packs);
     assert_has(&h, "Pick the resources");
-    assert!(disabled(&h, "🔍 Check pack"), "nothing ticked yet");
-    assert!(disabled(&h, "▶  Build pack…"));
+    assert!(disabled(&h, "Check pack"), "nothing ticked yet");
+    assert!(disabled(&h, "Build pack…"));
 
     // The two alpha copies have distinguishable rows here too.
     let alphas: Vec<String> = checkbox(&h, "alpha").iter().map(|n| n.accesskit_node().label().unwrap()).collect();
@@ -681,12 +698,12 @@ fn pack_select_check_and_build() {
         h.state_mut().pack.name = bad.into();
         settle(&mut h);
         assert_has(&h, "Use only letters, numbers, - and _");
-        assert!(disabled(&h, "🔍 Check pack"), "name {bad:?}");
+        assert!(disabled(&h, "Check pack"), "name {bad:?}");
     }
     // Typed into the real field.
     h.state_mut().pack.name = "first_name".into();
     settle(&mut h);
-    click(&mut h, "🔍 Check pack");
+    check_pack(&mut h);
     assert!(h.state().pack.plan.is_some());
     fn name_field(h: &H) -> Node<'_> {
         let name = h.state().pack.name.clone();
@@ -697,11 +714,11 @@ fn pack_select_check_and_build() {
     assert!(h.state().pack.plan.is_none(), "renaming drops the old check");
     assert!(!has(&h, "Use only letters"));
 
-    click(&mut h, "🔍 Check pack");
+    check_pack(&mut h);
     assert!(h.state().pack.plan.is_some());
     assert_has(&h, "Will write");
-    assert_has(&h, "📁 gk_test_pack");
-    assert!(!disabled(&h, "▶  Build pack…"));
+    assert_has(&h, "gk_test_pack");
+    assert!(!disabled(&h, "Build pack…"));
 
     // The button opens a folder dialog; drive the same build with a temp folder instead.
     let ctx = h.ctx.clone();
@@ -712,7 +729,7 @@ fn pack_select_check_and_build() {
         Some(Ok(p)) => assert_eq!(p, &[out.join("gk_test_pack")]),
         other => panic!("build failed: {other:?}"),
     }
-    assert_has(&h, "✔ Pack written to");
+    assert_has(&h, "Pack written to");
     assert_has(&h, "ensure gk_test_pack");
     assert!(out.join("gk_test_pack/fxmanifest.lua").is_file());
 
@@ -720,7 +737,7 @@ fn pack_select_check_and_build() {
     checkbox(&h, "missing")[0].click();
     settle(&mut h);
     assert!(h.state().pack.plan.is_none() && h.state().pack.result.is_none());
-    assert!(!disabled(&h, "🔍 Check pack"), "one resource can be packed or split on its own");
+    assert!(!disabled(&h, "Check pack"), "one resource can be packed or split on its own");
 }
 
 #[test]
@@ -729,8 +746,8 @@ fn pack_escrowed_resources_cannot_be_ticked() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
-    let locked = checkbox(&h, "🔒 locked");
+    click(&mut h, "Packs");
+    let locked = checkbox(&h, "locked");
     assert_eq!(locked.len(), 1);
     assert!(locked[0].accesskit_node().is_disabled());
     locked[0].click();
@@ -741,10 +758,10 @@ fn pack_escrowed_resources_cannot_be_ticked() {
     let bi = ws(&h).resources.iter().position(|r| r.name == "broken").unwrap();
     h.state_mut().pack.selected.extend([li, bi]);
     settle(&mut h);
-    click(&mut h, "🔍 Check pack");
+    check_pack(&mut h);
     let plan = h.state().pack.plan.as_ref().unwrap();
     assert!(plan.issues.iter().any(|i| i.level == Level::Error), "an escrowed resource can't be merged: {:?}", plan.issues.iter().map(|i| &i.text).collect::<Vec<_>>());
-    assert!(disabled(&h, "▶  Build pack…"), "a plan with errors can't be built");
+    assert!(disabled(&h, "Build pack…"), "a plan with errors can't be built");
 }
 
 #[test]
@@ -753,7 +770,7 @@ fn pack_select_all_skips_locked_and_follows_the_filter() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     click(&mut h, "Select all");
     let locked = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
     let rows = h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count();
@@ -774,7 +791,7 @@ fn pack_advanced_details_and_filter() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     h.state_mut().pack.search = "BROK".into();
     settle(&mut h);
     assert_eq!(h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count(), 1);
@@ -783,7 +800,7 @@ fn pack_advanced_details_and_filter() {
     h.state_mut().pack.selected.extend([a, b]);
     h.state_mut().advanced = true;
     settle(&mut h);
-    click(&mut h, "🔍 Check pack");
+    check_pack(&mut h);
     assert_has(&h, "my_car_pack: generated fxmanifest.lua");
     click(&mut h, "my_car_pack: generated fxmanifest.lua");
     click(&mut h, "my_car_pack: files to copy");
@@ -805,18 +822,18 @@ fn liveries_page_before_the_car_scan_finishes() {
         let i = find_car(&h, "gstbulgts1");
         h.state_mut().selected = Some(i);
         settle(&mut h);
-        assert!(!has(&h, "🎨  Make liveries"), "no livery button before the scan is done");
+        assert!(!has(&h, "Make liveries"), "no livery button before the scan is done");
     }
-    click(&mut h, "🎨 Liveries");
-    assert!(h.state().livering);
+    click(&mut h, "Liveries");
+    assert_eq!(h.state().page, Page::Liveries);
     assert_has(&h, "Finding the cars that have YFT liveries…");
     // Dropping images here is ignored (nothing to attach them to) and doesn't panic.
     let img = png(&f.work, "early.png", [1, 2, 3, 255]);
     drop_files(&mut h, None, &[img]);
     settle(&mut h);
     assert!(h.state().livery.rows.is_empty());
-    click(&mut h, "📦 Packs");
-    click(&mut h, "🎨 Liveries");
+    click(&mut h, "Packs");
+    click(&mut h, "Liveries");
     assert_has(&h, "Finding the cars");
 }
 
@@ -844,8 +861,8 @@ fn liveries_car_template_and_texture_pickers() {
     h.state_mut().selected = Some(i);
     wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
     // The car page offers the livery maker for this car.
-    click(&mut h, "🎨  Make liveries");
-    assert!(h.state().livering);
+    click(&mut h, "Make liveries");
+    assert_eq!(h.state().page, Page::Liveries);
     let car = h.state().livery.cars.as_ref().unwrap()[0].clone();
     assert_eq!(car.liveries.len(), 3);
     assert_has(&h, "Pick the car");
@@ -897,7 +914,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     let names: Vec<String> = l.check.as_ref().unwrap().items.iter().map(|i| i.model_name.clone().unwrap()).collect();
     assert_ne!(names[0], names[1]);
     for n in &names {
-        assert_has(&h, &format!("✓ {n}"));
+        assert_has(&h, &format!("{n}"));
     }
     assert_has(&h, "64 × 48");
     assert_has(&h, "red_flames.png");
@@ -908,7 +925,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     // The remove button is reachable, not hidden under the side panel.
     let x = h.get_all_by_label("✖").next().unwrap().rect();
     let side = find(&h, "Preview").rect();
-    assert!(x.right() <= side.left(), "✖ {x:?} runs under the side panel at {side:?}");
+    assert!(x.right() <= side.left(), "{x:?} runs under the side panel at {side:?}");
 
     // Edit name, shop name, label through the fields.
     let field = h.query_all_by(|n| n.placeholder().is_some_and(|p| p.ends_with("(next free)"))).next().unwrap();
@@ -925,7 +942,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     assert!(matches!(&items[0].save_as, SaveAs::New { model_name } if model_name == "my_liv_9"));
     assert!(items.iter().any(|i| i.label.as_deref() == Some("MY_LABEL")));
     wait(&mut h, "status for the typed name", |a| a.livery.check.as_ref().is_some_and(|c| c.items.first().and_then(|i| i.model_name.as_deref()) == Some("my_liv_9")));
-    assert_has(&h, "✓ my_liv_9");
+    assert_has(&h, "my_liv_9");
 
     // Save as → Replace through the row's combo box.
     h.query_all_by(|n| n.role() == egui::accesskit::Role::ComboBox && n.value().as_deref() == Some("a new livery")).next().unwrap().click();
@@ -946,7 +963,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     click(&mut h, "Clear");
     assert!(h.state().livery.rows.is_empty());
     assert_has(&h, "No images yet");
-    assert!(disabled(&h, "▶  Make liveries"));
+    assert!(disabled(&h, "Make liveries"));
 }
 
 #[test]
@@ -962,7 +979,7 @@ fn liveries_unreadable_image_blocks_make() {
     h.state_mut().livery.out_dir = f.work.join("out").display().to_string();
     h.state_mut().livery.dirty();
     wait(&mut h, "check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
-    assert!(!disabled(&h, "▶  Make liveries"));
+    assert!(!disabled(&h, "Make liveries"));
 
     let bad = f.work.join("bad.png");
     fs::write(&bad, b"not a png").unwrap();
@@ -973,13 +990,13 @@ fn liveries_unreadable_image_blocks_make() {
         let rows = h.state().livery.rows.len();
         h.step();
         let l = &h.state().livery;
-        if rows == 2 && !disabled(&h, "▶  Make liveries") {
+        if rows == 2 && !disabled(&h, "Make liveries") {
             assert_eq!(l.check.as_ref().map(|c| c.items.len()), Some(2), "Make is enabled from a check of the old row list");
         }
     }
     wait(&mut h, "the re-check", |a| a.livery.check.as_ref().is_some_and(|c| c.items.len() == 2));
-    assert!(disabled(&h, "▶  Make liveries"));
-    assert_has(&h, "✖ ");
+    assert!(disabled(&h, "Make liveries"));
+    assert_has(&h, icons::ERROR);
 }
 
 #[test]
@@ -993,7 +1010,7 @@ fn liveries_make_into_a_new_folder() {
     let a = png(&f.work, "art_one.png", [220, 40, 80, 255]);
     let b = png(&f.work, "art_two.png", [30, 200, 90, 255]);
     livery_ready(&mut h, &f, &[a, b]);
-    assert!(disabled(&h, "▶  Make liveries"), "no output folder typed yet");
+    assert!(disabled(&h, "Make liveries"), "no output folder typed yet");
 
     let out = f.work.join("export");
     let field = h.get_by(|n| n.placeholder() == Some("Pick an empty or new folder"));
@@ -1001,7 +1018,7 @@ fn liveries_make_into_a_new_folder() {
     field.type_text(&out.display().to_string());
     settle(&mut h);
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
-    assert!(!disabled(&h, "▶  Make liveries"));
+    assert!(!disabled(&h, "Make liveries"));
     // The toggle's label flips it and counts as a change.
     let g = h.state().livery.generation;
     click(&mut h, "Also save the .dds textures");
@@ -1011,7 +1028,7 @@ fn liveries_make_into_a_new_folder() {
     assert!(h.state().livery.save_dds);
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
 
-    click(&mut h, "▶  Make liveries");
+    click(&mut h, "Make liveries");
     assert!(h.state().livery.running || h.state().livery.report.is_some());
     wait(&mut h, "make", |a| !a.livery.running);
     match &h.state().livery.report {
@@ -1022,14 +1039,14 @@ fn liveries_make_into_a_new_folder() {
         }
         other => panic!("make failed: {other:?}"),
     }
-    assert_has(&h, "✔ Done:");
+    assert_has(&h, "Done:");
     assert_has(&h, "Reload the folder");
     assert!(out.is_dir());
     // A second run into the same folder is refused by the check.
     h.state_mut().livery.dirty();
     wait(&mut h, "the check", |a| a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation && !a.livery.check.as_ref().unwrap().is_ok());
     assert_has(&h, "Choose a new output folder");
-    assert!(disabled(&h, "▶  Make liveries"));
+    assert!(disabled(&h, "Make liveries"));
 }
 
 #[test]
@@ -1047,14 +1064,14 @@ fn liveries_make_into_the_resource() {
     assert_has(&h, "Writes straight into the car's resource");
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
     let before = fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap();
-    click(&mut h, "▶  Make liveries");
+    click(&mut h, "Make liveries");
     wait(&mut h, "make", |a| !a.livery.running);
     let Some(Ok(r)) = &h.state().livery.report else { panic!("make failed: {:?}", h.state().livery.report) };
     assert!(!r.backups.is_empty(), "changed files are backed up");
     assert_ne!(fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap(), before, "the kit got the new livery");
-    assert_has(&h, "✔ Done:");
+    assert_has(&h, "Done:");
     // Reload sees the new livery.
-    click(&mut h, "⟳ Reload");
+    click(&mut h, "Reload");
     wait(&mut h, "the rescan", |a| a.data.is_some());
     go_liveries(&mut h);
     assert_eq!(h.state().livery.cars.as_ref().unwrap()[0].liveries.len(), 4);
@@ -1100,11 +1117,11 @@ fn dark_light_switching() {
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
     assert!(theme::pal().window == theme::DARK.window);
-    click(&mut h, "☀ Light");
+    click(&mut h, "Light");
     assert!(!h.state().dark);
     assert!(theme::pal().window == theme::LIGHT.window);
     assert_eq!(h.ctx.theme(), egui::Theme::Light);
-    click(&mut h, "🌙 Dark");
+    click(&mut h, "Dark");
     assert!(h.state().dark);
     assert_eq!(h.ctx.theme(), egui::Theme::Dark);
     assert!(theme::pal().window == theme::DARK.window);
@@ -1154,7 +1171,7 @@ fn every_page_at_the_minimum_window_size() {
         h.state_mut().selected = None;
         settle(&mut h);
         snapshot(&mut h, &format!("small_overview_{mode}"));
-        check(&mut h, "overview", &["⟳ Reload", "🏠 Overview", "📦 Packs", "🎨 Liveries", "Advanced", "cars with errors", "cars with warnings"]);
+        check(&mut h, "overview", &["Reload", "Overview", "Packs", "Liveries", "Advanced", "cars with errors", "cars with warnings"]);
 
         for tab in TABS {
             h.state_mut().advanced = true;
@@ -1162,15 +1179,15 @@ fn every_page_at_the_minimum_window_size() {
             h.state_mut().tab = tab;
             settle(&mut h);
             wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
-            check(&mut h, "car page", &["Summary", "Model", "Textures", "Files", "Meta XML"]);
+            check(&mut h, "car page", &["Summary", "Model", "Textures", "Files", "Meta XML", "Open folder…", "Reload", "Advanced"]);
         }
         snapshot(&mut h, &format!("small_car_{mode}"));
 
-        click(&mut h, "📦 Packs");
+        click(&mut h, "Packs");
         snapshot(&mut h, &format!("small_pack_{mode}"));
-        check(&mut h, "packs", &["🔍 Check pack", "▶  Build pack…", "Clear"]);
+        check(&mut h, "packs", &["Check pack", "Build pack…", "Clear"]);
 
-        click(&mut h, "🎨 Liveries");
+        click(&mut h, "Liveries");
         if f.liveries {
             if h.state().livery.rows.is_empty() {
                 let img = png(&f.work, "small.png", [200, 10, 10, 255]);
@@ -1178,10 +1195,9 @@ fn every_page_at_the_minimum_window_size() {
                 wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some());
             }
             snapshot(&mut h, &format!("small_liveries_{mode}"));
-            check(&mut h, "liveries", &["▶  Make liveries", "+  Add images", "New folder", "Into resource"]);
+            check(&mut h, "liveries", &["Make liveries", "Add images", "New folder", "Into resource"]);
         }
-        h.state_mut().livering = false;
-        h.state_mut().packing = false;
+        h.state_mut().page = Page::Home;
     }
 }
 
@@ -1206,19 +1222,19 @@ fn snapshots_at_normal_size() {
     snapshot(&mut h, "car_locked");
     let (a, b) = (ws(&h).resources.iter().position(|r| r.name == "broken").unwrap(), ws(&h).resources.iter().position(|r| r.name == "missing").unwrap());
     h.state_mut().pack.selected.extend([a, b]);
-    click(&mut h, "📦 Packs");
-    click(&mut h, "🔍 Check pack");
+    click(&mut h, "Packs");
+    check_pack(&mut h);
     snapshot(&mut h, "pack");
     if f.liveries {
-        click(&mut h, "🎨 Liveries");
+        click(&mut h, "Liveries");
         let img = png(&f.work, "snap.png", [240, 80, 50, 255]);
         drop_files(&mut h, None, &[img]);
         wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some() && a.livery.checked_generation == a.livery.generation);
         settle(&mut h);
         snapshot(&mut h, "liveries");
-        click(&mut h, "☀ Light");
+        click(&mut h, "Light");
         snapshot(&mut h, "liveries_light");
-        click(&mut h, "🌙 Dark");
+        click(&mut h, "Dark");
     }
 }
 
@@ -1241,7 +1257,7 @@ fn real_folder_smoke() {
     eprintln!("scan: {} resources, {n} cars in {:.1?}", ws(&h).resources.len(), t.elapsed());
     assert!(n > 500);
     assert_eq!(car_count_line(&h), format!("{n} of {n} cars"));
-    for (filter, label) in [(Filter::Problems, "⚠ Problems"), (Filter::Locked, "🔒 Locked"), (Filter::All, "All")] {
+    for (filter, label) in [(Filter::Problems, "Problems"), (Filter::Locked, "Locked"), (Filter::All, "All")] {
         click(&mut h, label);
         assert!(h.state().filter == filter);
         eprintln!("{label}: {}", car_count_line(&h));
@@ -1263,10 +1279,10 @@ fn real_folder_smoke() {
         }
     }
     snapshot(&mut h, "real_car");
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     snapshot(&mut h, "real_pack");
     let t = Instant::now();
-    click(&mut h, "🎨 Liveries");
+    click(&mut h, "Liveries");
     wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
     let cars = h.state().livery.cars.as_ref().unwrap().len();
     eprintln!("livery cars: {cars} (scan finished {:.1?} after opening the page)", t.elapsed());
@@ -1320,8 +1336,9 @@ fn ui_symbols() -> std::collections::BTreeSet<char> {
 #[test]
 fn every_ui_symbol_has_a_glyph() {
     let _s = serial();
-    let symbols = ui_symbols();
-    assert!(symbols.contains(&'🔒') && symbols.contains(&'·'), "the scan finds the symbols: {symbols:?}");
+    let mut symbols = ui_symbols();
+    assert!(symbols.contains(&'·'), "the scan finds the symbols: {symbols:?}");
+    symbols.extend(icons::ALL.iter().flat_map(|s| s.chars()));
     let text: String = symbols.iter().collect();
     for c in &symbols {
         eprintln!("checking U+{:04X} {c}", *c as u32);
@@ -1354,7 +1371,7 @@ fn a_crashed_folder_scan_shows_an_error_with_retry() {
     settle(&mut h);
     assert!(h.state().loading.is_none());
     assert_has(&h, "Couldn't read this folder (internal error)");
-    click(&mut h, "⟳  Retry");
+    click(&mut h, "Retry");
     wait(&mut h, "the folder scan", |a| a.data.is_some());
 }
 
@@ -1364,7 +1381,7 @@ fn a_crashed_pack_build_stops_the_spinner() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     let (tx, rx) = channel();
     drop(tx);
     h.state_mut().pack.building = Some(rx);
@@ -1393,7 +1410,7 @@ fn engine_sound_linked_by_name_is_shown_as_fine() {
     h.state_mut().selected = Some(find_car(&h, "zed1"));
     settle(&mut h);
     assert_has(&h, "zed1 (custom, from zed_audio, linked by name)");
-    assert!(!has(&h, "🔧 Use"), "nothing to fix: the game links it by name");
+    assert!(!has(&h, &icons::label(icons::FIX, "Use")), "nothing to fix: the game links it by name");
 }
 
 #[test]
@@ -1402,7 +1419,7 @@ fn a_second_pack_build_keeps_its_spinner_until_it_finishes() {
     let f = fixture();
     let mut h = harness([1280.0, 800.0]);
     loaded(&mut h, &f.root);
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     // The first build's result is still on screen when the second one starts.
     h.state_mut().pack.result = Some(Ok(vec![f.work.join("first")]));
     let (tx, rx) = channel();
@@ -1437,20 +1454,20 @@ fn page_frame_times() {
         per
     };
     time(&mut h, "overview");
-    click(&mut h, "📦 Packs");
+    click(&mut h, "Packs");
     time(&mut h, "packs, nothing ticked");
     click(&mut h, "Select all");
     time(&mut h, "packs, all ticked");
-    click(&mut h, "🔍 Check pack");
+    check_pack(&mut h);
     wait(&mut h, "the pack check", |a| a.pack.plan.is_some());
     let mut worst = time(&mut h, "packs, checked");
     eprintln!("{} selected, {} issues", h.state().pack.selected.len(), h.state().pack.plan.as_ref().unwrap().issues.len());
-    click(&mut h, "⚔ Conflicts");
+    click(&mut h, "Conflicts");
     worst = worst.max(time(&mut h, "conflicts"));
-    click(&mut h, "🎨 Liveries");
+    click(&mut h, "Liveries");
     wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
     worst = worst.max(time(&mut h, "liveries"));
-    h.state_mut().livering = false;
+    h.state_mut().page = Page::Home;
     h.state_mut().selected = Some(0);
     for tab in TABS {
         h.state_mut().tab = tab;
@@ -1459,4 +1476,11 @@ fn page_frame_times() {
         worst = worst.max(time(&mut h, "car page"));
     }
     assert!(worst < Duration::from_millis(30), "every page should stay smooth");
+}
+
+/// Clicks Check pack and waits for the check (it runs on a worker thread).
+#[track_caller]
+fn check_pack(h: &mut H) {
+    click(h, "Check pack");
+    wait(h, "the pack check", |a| a.pack.checking.is_none());
 }

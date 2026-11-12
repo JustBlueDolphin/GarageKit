@@ -2,6 +2,7 @@
 //! GarageKit: everything about the cars in a FiveM server folder, in one window.
 
 mod conflicts_page;
+mod icons;
 mod livery_page;
 mod pack_page;
 mod theme;
@@ -10,9 +11,9 @@ mod gui_tests;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use garagekit_core::formats::stats::{AssetStats, Detail, StatsStatus, TextureStats, YftStats};
-use garagekit_meta::checks::{Issue, Level, resource_issues, vehicle_issues};
+use garagekit_meta::checks::{Fix, Issue, Level, resource_issues, vehicle_issues};
 use garagekit_meta::cache::ScanCache;
-use garagekit_meta::conflicts::{self, Conflict};
+use garagekit_meta::conflicts::{self, Conflict, ConflictKind};
 use garagekit_meta::sounds::{SoundIndex, SoundInfo, SoundSource};
 use garagekit_meta::workspace::{FileRef, MetaRef, Vehicle, Workspace};
 use rayon::prelude::*;
@@ -81,6 +82,15 @@ enum Tab {
     Meta,
 }
 
+/// The page under the header. `Home` is the overview, or the car page while a car is selected.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Page {
+    Home,
+    Conflicts,
+    Packs,
+    Liveries,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
@@ -97,15 +107,14 @@ struct App {
     search: String,
     filter: Filter,
     selected: Option<usize>,
-    /// Showing the pack manager instead of a car or the overview.
-    packing: bool,
+    page: Page,
+    /// Where the open car was picked from, for its back link (the overview when `None`).
+    back: Option<Page>,
     pack: pack_page::PackPage,
-    /// Showing the livery maker.
-    livering: bool,
     livery: livery_page::LiveryPage,
-    /// Showing the server-wide conflicts.
-    conflicting: bool,
     conflicts: conflicts_page::ConflictsPage,
+    /// Folders opened before, newest first.
+    recent: Vec<PathBuf>,
     tab: Tab,
     advanced: bool,
     dark: bool,
@@ -134,12 +143,12 @@ impl App {
             search: String::new(),
             filter: Filter::All,
             selected: None,
-            packing: false,
+            page: Page::Home,
+            back: None,
             pack: Default::default(),
-            livering: false,
             livery: Default::default(),
-            conflicting: false,
             conflicts: Default::default(),
+            recent: vec![],
             tab: Tab::Summary,
             advanced: false,
             dark: true,
@@ -156,11 +165,13 @@ impl App {
         if let Some(s) = cc.storage {
             app.dark = eframe::get_value(s, "dark").unwrap_or(true);
             app.advanced = eframe::get_value(s, "advanced").unwrap_or(false);
+            app.recent = eframe::get_value::<Vec<String>>(s, "recent").unwrap_or_default().into_iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
             if let Some(f) = eframe::get_value::<String>(s, "folder").map(PathBuf::from).filter(|p| p.is_dir()) {
                 app.open(f, &cc.egui_ctx);
             }
         }
         theme::use_dark(&cc.egui_ctx, app.dark);
+        theme::use_advanced(&cc.egui_ctx, app.advanced);
         app
     }
 
@@ -186,11 +197,15 @@ impl App {
             data.fill_sounds();
             ctx.request_repaint();
         });
+        self.recent.retain(|r| *r != folder);
+        self.recent.insert(0, folder.clone());
+        self.recent.truncate(5);
         self.folder = Some(folder);
         self.loading = Some(rx);
         self.load_failed = false;
         self.data = None;
         self.selected = None;
+        self.back = None;
         // Resource indices change on reload, so a half-made pack selection would point at the wrong ones.
         self.pack = Default::default();
         self.livery = Default::default();
@@ -250,6 +265,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "advanced", &self.advanced);
         eframe::set_value(storage, "dark", &self.dark);
+        eframe::set_value(storage, "recent", &self.recent.iter().map(|r| r.to_string_lossy().to_string()).collect::<Vec<_>>());
         if let Some(f) = &self.folder {
             eframe::set_value(storage, "folder", &f.to_string_lossy().to_string());
         }
@@ -297,69 +313,70 @@ impl eframe::App for App {
             self.stats.insert(p, Some(s));
         }
 
+        // Tests (and the switch) set `advanced`; the theme follows it.
+        if theme::advanced() != self.advanced {
+            theme::use_advanced(&ctx, self.advanced);
+            let title = if self.advanced { concat!("GarageKit ", env!("CARGO_PKG_VERSION"), " (Advanced)") } else { concat!("GarageKit ", env!("CARGO_PKG_VERSION")) };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+        }
+        // A folder dropped onto the window opens it (the livery page takes dropped images itself).
+        if self.page != Page::Liveries || self.data.is_none() {
+            let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.is_dir()));
+            if let Some(d) = dropped {
+                self.open(d, &ctx);
+            }
+        }
+
         let p = theme::pal();
         let header = egui::Frame::new().fill(p.header).inner_margin(egui::Margin::symmetric(20, 12)).stroke(egui::Stroke::new(1.0, p.border));
-        egui::Panel::top("top").frame(header).show(ui, |ui| {
+        let top = egui::Panel::top("top").frame(header).show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::logo(ui, 40.0);
                 // The page switcher needs the room on narrow windows.
                 let (wide, roomy) = (self.data.is_none() || ui.available_width() > 1150.0, ui.available_width() > 950.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("GarageKit").font(theme::semibold(20.0)).color(p.text)).on_hover_text(concat!("Version ", env!("CARGO_PKG_VERSION")));
-                    if wide {
-                        ui.label(theme::muted("Every car on your server: health, models, textures, mods, packs and liveries."));
-                    }
-                });
-                if self.data.is_some() {
+                if roomy || self.data.is_none() {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("GarageKit").font(theme::semibold(20.0)).color(p.text)).on_hover_text(concat!("Version ", env!("CARGO_PKG_VERSION")));
+                            if self.advanced {
+                                theme::badge(ui, &format!("{} Advanced", icons::ADVANCED), p.accent).on_hover_text("Advanced mode: raw files, IDs and paths are shown");
+                            }
+                        });
+                        if wide && self.data.is_none() {
+                            ui.label(theme::muted("Every car on your server: health, models, textures, mods, packs and liveries."));
+                        }
+                    });
+                }
+                if let Some(data) = self.data.clone() {
                     ui.add_space(16.0);
-                    self.page_switch(ui);
+                    self.page_switch(ui, &data);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let themes: &[(bool, &str)] = if roomy { &[(false, "☀ Light"), (true, "🌙 Dark")] } else { &[(false, "☀"), (true, "🌙")] };
+                    let (light, dark) = (icons::label(icons::LIGHT, "Light"), icons::label(icons::DARK, "Dark"));
+                    let themes: &[(bool, &str)] = if roomy { &[(false, light.as_str()), (true, dark.as_str())] } else { &[(false, icons::LIGHT), (true, icons::DARK)] };
                     if theme::segmented(ui, &mut self.dark, themes) {
                         theme::use_dark(&ctx, self.dark);
                     }
                     ui.add_space(12.0);
                     theme::toggle_labeled(ui, &mut self.advanced, "Advanced")
-                        .on_hover_text("Also show raw meta XML, handling values, file versions and memory segments");
+                        .on_hover_text("Also show raw meta XML, file names, IDs, handling values, file versions and memory segments");
                 });
             });
         });
+        // Advanced mode: an accent strip under the header, so the mode shows on every page.
+        if self.advanced {
+            let r = top.response.rect;
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 3.0), r.right_bottom()), 0.0, p.accent);
+        }
 
         let body = egui::Frame::new().fill(p.window).inner_margin(12);
         let Some(data) = self.data.clone() else {
             egui::CentralPanel::default().frame(body).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 4.0);
-                    ui.set_max_width(520.0);
-                    theme::card(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            if self.loading.is_some() {
-                                ui.spinner();
-                                ui.label(RichText::new("Reading every resource, meta and stream file…").font(theme::semibold(15.0)));
-                            } else if self.load_failed {
-                                ui.label(RichText::new("Couldn't read this folder (internal error)").font(theme::semibold(18.0)).color(p.bad));
-                                ui.label(theme::muted("Something in it tripped GarageKit up. Please open an issue on GitHub with the folder's name."));
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if let Some(f) = self.folder.clone()
-                                        && theme::accent_button(ui, "⟳  Retry").clicked()
-                                    {
-                                        self.open(f, &ctx);
-                                    }
-                                    if ui.button("📂  Open another folder…").clicked() {
-                                        self.pick_folder(&ctx);
-                                    }
-                                });
-                            } else {
-                                ui.label(RichText::new("Open a folder to start").font(theme::semibold(18.0)));
-                                ui.label(theme::muted("Pick your server's resources folder, a car pack, or a single car. GarageKit finds every car in it."));
-                                ui.add_space(10.0);
-                                if theme::accent_button(ui, "📂  Open folder…").clicked() {
-                                    self.pick_folder(&ctx);
-                                }
-                            }
-                        });
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() / 6.0).max(8.0));
+                        ui.set_max_width(560.0);
+                        theme::card(ui, |ui| self.start_card(ui, &ctx));
                     });
                 });
             });
@@ -367,18 +384,26 @@ impl eframe::App for App {
         };
 
         self.livery.poll(&data, &ctx);
-        egui::Panel::left("cars").frame(body).resizable(true).default_size(330.0).show_separator_line(false).show(ui, |ui| self.car_list(ui, &data, &ctx));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.window).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 12 })).show(ui, |ui| match self.selected {
-            _ if self.livering => self.livery.show(ui, &data),
-            _ if self.packing => self.pack.show(ui, &data, self.advanced),
-            _ if self.conflicting => {
+        self.status_bar(ui, &data);
+        let home = self.page == Page::Home;
+        if home {
+            egui::Panel::left("cars").frame(body).resizable(true).default_size(if ui.available_width() < 1000.0 { 280.0 } else { 320.0 }).show_separator_line(false).show(ui, |ui| self.car_list(ui, &data));
+        }
+        let left = if home { 0 } else { 12 };
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.window).inner_margin(egui::Margin { left, right: 12, top: 12, bottom: 12 })).show(ui, |ui| match self.page {
+            Page::Liveries => self.livery.show(ui, &data),
+            Page::Packs => self.pack.show(ui, &data, self.advanced),
+            Page::Conflicts => {
                 if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts) {
-                    self.conflicting = false;
+                    self.page = Page::Home;
                     self.selected = Some(car);
+                    self.back = Some(Page::Conflicts);
                 }
             }
-            Some(i) => self.car_page(ui, &data, i, &ctx),
-            None => overview(ui, &data),
+            Page::Home => match self.selected {
+                Some(i) => self.car_page(ui, &data, i, &ctx),
+                None => self.overview(ui, &data),
+            },
         });
     }
 }
@@ -391,9 +416,9 @@ fn cache_dir() -> Option<PathBuf> {
 fn level_style(l: Level) -> (&'static str, Color32) {
     let p = theme::pal();
     match l {
-        Level::Error => ("✖", p.bad),
-        Level::Warning => ("⚠", p.warn),
-        Level::Info => ("ℹ", p.info),
+        Level::Error => (icons::ERROR, p.bad),
+        Level::Warning => (icons::WARNING, p.warn),
+        Level::Info => (icons::INFO, p.info),
     }
 }
 
@@ -412,66 +437,153 @@ impl App {
         }
     }
 
-    /// Overview / Packs / Liveries / Conflicts, in the header.
-    fn page_switch(&mut self, ui: &mut Ui) {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Page {
-            Overview,
-            Pack,
-            Liveries,
-            Conflicts,
-            Car,
-        }
-        let mut page = if self.livering {
-            Page::Liveries
-        } else if self.conflicting {
-            Page::Conflicts
-        } else if self.packing {
-            Page::Pack
-        } else if self.selected.is_none() {
-            Page::Overview
-        } else {
-            Page::Car
-        };
-        if theme::segmented(ui, &mut page, &[(Page::Overview, "🏠 Overview"), (Page::Pack, "📦 Packs"), (Page::Liveries, "🎨 Liveries"), (Page::Conflicts, "⚔ Conflicts")]) {
-            self.packing = page == Page::Pack;
-            self.livering = page == Page::Liveries;
-            self.conflicting = page == Page::Conflicts;
-            if page == Page::Overview {
-                self.selected = None;
+    /// The start screen: what to open, recent folders, the loading spinner or a failed load.
+    fn start_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let p = theme::pal();
+        ui.vertical_centered(|ui| {
+            let name = self.folder.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if self.loading.is_some() {
+                ui.spinner();
+                ui.label(RichText::new(format!("Finding your cars in {name}…")).font(theme::semibold(15.0)));
+                ui.label(theme::muted("A big server takes up to a minute the first time. After that it opens in a second."));
+            } else if self.load_failed {
+                ui.label(RichText::new("Couldn't read this folder (internal error)").font(theme::semibold(18.0)).color(p.bad));
+                ui.label(theme::muted("Something in it tripped GarageKit up. Please open an issue on GitHub with the folder's name."));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if let Some(f) = self.folder.clone()
+                        && theme::accent_button(ui, &icons::label(icons::RELOAD, " Retry")).clicked()
+                    {
+                        self.open(f, ctx);
+                    }
+                    if ui.button(icons::label(icons::OPEN_FOLDER, " Open another folder…")).clicked() {
+                        self.pick_folder(ctx);
+                    }
+                });
+            } else {
+                ui.label(RichText::new(icons::OPEN_FOLDER).size(40.0).color(p.accent));
+                ui.label(RichText::new("Open your server's resources folder").font(theme::semibold(18.0)));
+                ui.label(theme::muted("Usually server-data\\resources. A car pack or a single car works too: GarageKit finds every car in it."));
+                ui.add_space(10.0);
+                if theme::accent_button(ui, &icons::label(icons::OPEN_FOLDER, " Open folder…")).clicked() {
+                    self.pick_folder(ctx);
+                }
+                ui.label(RichText::new("or drop a folder onto this window").small().color(p.faint));
+                ui.add_space(12.0);
+                for (icon, text) in [
+                    (icons::HEALTH, "Checks every car and says in plain words what's wrong"),
+                    (icons::NAV_CONFLICTS, "Finds clashes between resources: IDs, names, files, sounds"),
+                    (icons::NAV_PACKS, "Builds tidy packs and makes liveries from your images"),
+                ] {
+                    ui.label(RichText::new(format!("{icon}  {text}")).color(p.muted));
+                }
+                if !self.recent.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(theme::caption("Recent folders"));
+                    for f in self.recent.clone() {
+                        if ui.link(icons::label(icons::FOLDER, &f.display().to_string())).clicked() {
+                            self.open(f, ctx);
+                        }
+                    }
+                }
             }
+        });
+    }
+
+    /// The bottom bar on every page: the folder, background work and the mode.
+    fn status_bar(&mut self, ui: &mut Ui, data: &Loaded) {
+        let p = theme::pal();
+        let frame = egui::Frame::new().fill(p.header).inner_margin(egui::Margin::symmetric(12, 4)).stroke(egui::Stroke::new(1.0, p.border));
+        let ctx = ui.ctx().clone();
+        let bar = egui::Panel::bottom("status").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Narrow windows: the mode is an icon only, and the path gets what's left.
+                let roomy = ui.available_width() > 1000.0;
+                if let Some(f) = self.folder.clone() {
+                    let full = f.display().to_string();
+                    let shown = if self.advanced { full.clone() } else { f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| full.clone()) };
+                    ui.label(RichText::new(icons::FOLDER).color(p.muted));
+                    let room = (ui.available_width() - if roomy { 620.0 } else { 300.0 }).clamp(60.0, 640.0);
+                    let h = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(egui::vec2(room, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::tech(shown).color(p.muted)).truncate()).on_hover_text(full);
+                    });
+                }
+                if ui.small_button(icons::label(icons::OPEN_FOLDER, "Open folder…")).on_hover_text("Your resources folder, a car pack or one car").clicked() {
+                    self.pick_folder(&ctx);
+                }
+                if let Some(f) = self.folder.clone()
+                    && ui.small_button(icons::label(icons::RELOAD, "Reload")).on_hover_text("Read the folder again after you changed files").clicked()
+                {
+                    self.open(f, &ctx);
+                }
+                let jobs = [
+                    (data.sounds.get().is_none(), "Checking engine sounds…"),
+                    (self.livery.cars.is_none(), "Finding liveries…"),
+                    (self.optimizing.is_some(), "Optimizing liveries…"),
+                    (self.pack.building.is_some(), "Writing pack…"),
+                ];
+                for (_, what) in jobs.iter().filter(|(on, _)| *on) {
+                    ui.add_space(6.0);
+                    ui.spinner();
+                    ui.label(RichText::new(*what).small().color(p.muted));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.advanced {
+                        let text = if roomy { icons::label(icons::ADVANCED, "Advanced: raw files, IDs and paths") } else { icons::label(icons::ADVANCED, "Advanced") };
+                        ui.label(RichText::new(text).small().color(p.accent));
+                    } else {
+                        let text = if roomy { icons::label(icons::SIMPLE, "Simple view") } else { icons::SIMPLE.to_string() };
+                        ui.label(RichText::new(text).small().color(p.faint)).on_hover_text("Turn on Advanced in the top right for raw files, IDs and paths");
+                    }
+                });
+            });
+        });
+        if self.advanced {
+            let r = bar.response.rect;
+            ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.0, r.bottom())), 0.0, p.accent);
+        }
+    }
+
+    /// Overview / Conflicts / Packs / Liveries, in the header.
+    fn page_switch(&mut self, ui: &mut Ui, data: &Loaded) {
+        // `None` on a car page, so clicking Overview there goes back to the overview.
+        let mut page = Some(self.page).filter(|p| *p != Page::Home || self.selected.is_none());
+        let labels = [
+            (Some(Page::Home), icons::label(icons::NAV_CARS, "Overview")),
+            (Some(Page::Conflicts), icons::label(icons::NAV_CONFLICTS, "Conflicts")),
+            (Some(Page::Packs), icons::label(icons::NAV_PACKS, "Packs")),
+            (Some(Page::Liveries), icons::label(icons::NAV_LIVERIES, "Liveries")),
+        ];
+        let options: Vec<(Option<Page>, &str)> = labels.iter().map(|(p, l)| (*p, l.as_str())).collect();
+        if theme::segmented(ui, &mut page, &options)
+            && let Some(page) = page
+        {
             if page == Page::Liveries
                 && let Some(i) = self.selected
             {
                 self.livery.focus_car(i);
             }
+            if page == Page::Home {
+                self.selected = None;
+            }
+            self.page = page;
+            self.back = None;
+        }
+        let clashes = clashes(&data.conflicts);
+        if clashes.0 > 0 {
+            let p = theme::pal();
+            theme::count_bubble(ui, clashes.0, if clashes.1 { p.bad } else { p.warn }).on_hover_text(format!("{} clashes between resources", clashes.0));
         }
     }
 
-    fn car_list(&mut self, ui: &mut Ui, data: &Loaded, ctx: &egui::Context) {
+    fn car_list(&mut self, ui: &mut Ui, data: &Loaded) {
         let ws = &data.ws;
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("📂 Open folder…").on_hover_text("Your resources folder, a car pack or one car").clicked() {
-                    self.pick_folder(ctx);
-                }
-                if let Some(f) = self.folder.clone()
-                    && ui.button("⟳ Reload").on_hover_text("Read the folder again after you changed files").clicked()
-                {
-                    self.open(f, ctx);
-                }
-            });
-            if let Some(f) = &self.folder {
-                let path = f.display().to_string();
-                ui.add(egui::Label::new(RichText::new(&path).small().color(theme::pal().muted)).truncate()).on_hover_text(path);
-            }
-        });
-        ui.add_space(10.0);
-
-        theme::card(ui, |ui| {
         theme::section(ui, None, "Pick a car");
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search name, spawn name, make or resource").desired_width(f32::INFINITY));
-        theme::segmented(ui, &mut self.filter, &[(Filter::All, "All"), (Filter::Problems, "⚠ Problems"), (Filter::Locked, "🔒 Locked")]);
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(icons::label(icons::SEARCH, "Search name, spawn name, make or resource")).desired_width(f32::INFINITY));
+        let (problems, locked) = (icons::label(icons::WARNING, "Problems"), icons::label(icons::LOCKED, "Locked"));
+        theme::segmented(ui, &mut self.filter, &[(Filter::All, "All"), (Filter::Problems, &problems), (Filter::Locked, &locked)]);
         let q = self.search.to_lowercase();
         let rows: Vec<usize> = (0..ws.vehicles.len())
             .filter(|&i| {
@@ -489,20 +601,31 @@ impl App {
             })
             .collect();
         ui.label(RichText::new(format!("{} of {} cars", rows.len(), ws.vehicles.len())).weak());
-        let h = ui.text_style_height(&egui::TextStyle::Body) * 2.4;
+        if rows.is_empty() && !ws.vehicles.is_empty() {
+            ui.add_space(8.0);
+            ui.label(theme::muted("No cars match."));
+            if ui.button(icons::label(icons::CLEAR, "Clear search and filter")).clicked() {
+                self.search.clear();
+                self.filter = Filter::All;
+            }
+            return;
+        }
+        let adv = self.advanced;
+        let h = ui.text_style_height(&egui::TextStyle::Body) * if adv { 2.2 } else { 2.4 };
         // In a short window less than the default 64px minimum is left; never run past the bottom.
         egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(ui.available_height()).show_rows(ui, h, rows.len(), |ui, range| {
             for &i in &rows[range] {
                 let v = &ws.vehicles[i];
                 let mut text = egui::text::LayoutJob::default();
                 let body = egui::TextFormat { color: ui.visuals().strong_text_color(), ..Default::default() };
-                let weak = egui::TextFormat { color: ui.visuals().weak_text_color(), font_id: egui::FontId::proportional(11.0), ..Default::default() };
+                let weak_font = if adv { egui::FontId::monospace(10.5) } else { egui::FontId::proportional(11.0) };
+                let weak = egui::TextFormat { color: ui.visuals().weak_text_color(), font_id: weak_font, ..Default::default() };
                 if let Some(l) = worst(&data.issues[i]) {
                     let (g, c) = level_style(l);
                     text.append(&format!("{g} "), 0.0, egui::TextFormat { color: c, ..body.clone() });
                 }
                 if car_locked(ws, v) {
-                    text.append("🔒 ", 0.0, body.clone());
+                    text.append(&format!("{} ", icons::LOCKED), 0.0, egui::TextFormat { color: theme::pal().warn, ..body.clone() });
                 }
                 text.append(&ws.nice_name(v), 0.0, body);
                 // Category too, so two copies of one resource in different folders can be told apart.
@@ -519,14 +642,11 @@ impl App {
                 };
                 let galley = ui.fonts_mut(|f| f.layout_job(text));
                 // The empty right_text pushes the label to the left edge.
-                let button = egui::Button::selectable(!self.packing && !self.conflicting && self.selected == Some(i), galley).right_text("");
+                let button = egui::Button::selectable(self.selected == Some(i), galley).right_text("");
                 let r = ui.add(button.min_size(egui::vec2(ui.available_width(), h - 4.0))).on_hover_text(format!("{} · {place}", v.model));
                 if r.clicked() {
-                    self.packing = false;
-                    self.conflicting = false;
                     self.selected = Some(i);
-                    // On the livery page, picking a car with liveries switches the livery maker to it.
-                    self.livering = self.livering && self.livery.focus_car(i);
+                    self.back = None;
                 }
             }
         });
@@ -542,81 +662,146 @@ impl App {
         let v = &ws.vehicles[i];
         let res = &ws.resources[v.res];
         let p = theme::pal();
+        let mut go_back = false;
+        let mut to_pack = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let back = if self.back == Some(Page::Conflicts) { "Back to Conflicts" } else { "Back to the overview" };
+        if ui.link(RichText::new(icons::label(icons::BACK, back)).color(p.muted)).clicked() {
+            go_back = true;
+        }
+        ui.add_space(4.0);
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(ws.nice_name(v)).font(theme::semibold(22.0)).color(p.text));
                 if let Some(m) = &v.make {
                     ui.label(RichText::new(m).size(15.0).color(p.muted));
                 }
                 if car_locked(ws, v) {
-                    theme::badge(ui, "🔒 escrow locked", p.warn);
-                }
-                if self.livery.has_liveries(i) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::accent_button(ui, "🎨  Make liveries").on_hover_text("Open this car in the livery maker").clicked() {
-                            self.livering = self.livery.focus_car(i);
-                        }
-                    });
+                    theme::badge(ui, &icons::label(icons::LOCKED, "escrow locked"), p.warn)
+                        .on_hover_text("Its model files are encrypted with FiveM Asset Escrow, so GarageKit can't open them. The car still works on a server that owns it.");
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(theme::caption("Spawn name"));
                 ui.code(&v.model);
-                if ui.small_button("📋 Copy").on_hover_text("Copy the spawn name").clicked() {
+                if ui.small_button(icons::label(icons::COPY, "Copy")).on_hover_text("Copy the spawn name").clicked() {
                     ui.ctx().copy_text(v.model.clone());
                 }
                 ui.add_space(16.0);
                 ui.label(theme::caption("Resource"));
-                ui.label(&res.name);
-                if ui.small_button("Show folder").clicked() {
+                ui.label(theme::tech(&res.name));
+                if ui.small_button(icons::label(icons::REVEAL, "Show folder")).on_hover_text(res.root.display().to_string()).clicked() {
                     show_in_explorer(&res.root);
+                }
+            });
+            ui.add_space(4.0);
+            // What you can do with this car.
+            ui.horizontal_wrapped(|ui| {
+                let scanning = self.livery.cars.is_none();
+                let can_livery = self.livery.has_liveries(i);
+                let why = if scanning { "Still finding liveries…" } else { "This car has no livery slots to copy from" };
+                let make = if can_livery {
+                    theme::accent_button(ui, &icons::label(icons::NAV_LIVERIES, " Make liveries")).on_hover_text("Open this car in the livery maker")
+                } else {
+                    ui.add_enabled(false, egui::Button::new(icons::label(icons::NAV_LIVERIES, " Make liveries"))).on_disabled_hover_text(why)
+                };
+                if make.clicked() && self.livery.focus_car(i) {
+                    self.page = Page::Liveries;
+                }
+                let locked = res.is_escrowed();
+                let add = ui
+                    .add_enabled(!locked, egui::Button::new(icons::label(icons::NAV_PACKS, "Add to a pack")))
+                    .on_hover_text("Tick this car's resource on the Packs page")
+                    .on_disabled_hover_text("Locked (escrow) resources stay as they are and aren't packed");
+                if add.clicked() {
+                    to_pack = true;
                 }
             });
         });
         ui.add_space(10.0);
 
         let issues = &data.issues[i];
+        let sound = data.sounds.get().map(|s| &s[i]);
         let mut optimize = false;
+        let mut sound_fix = None;
         theme::card(ui, |ui| {
             let errors = issues.iter().filter(|i| i.level == Level::Error).count();
-            theme::section(ui, None, &match (errors, issues.len()) {
+            let (notes, real): (Vec<&Issue>, Vec<&Issue>) = issues.iter().partition(|i| i.level == Level::Info);
+            let title = match (errors, real.len()) {
                 (_, 0) => "Health".to_string(),
-                (0, n) => format!("Health · {n} note{}", if n == 1 { "" } else { "s" }),
+                (0, n) => format!("Health · {n} warning{}", if n == 1 { "" } else { "s" }),
                 (e, _) => format!("Health · {e} problem{} to fix", if e == 1 { "" } else { "s" }),
-            });
-            if issues.is_empty() {
-                ui.colored_label(p.good, "✔ No problems found. This car should spawn and work.");
+            };
+            theme::section(ui, None, &icons::label(icons::HEALTH, &title));
+            let sound_issues: Vec<_> = sound.into_iter().flat_map(|s| &s.issues).filter(|f| f.level != Level::Info).collect();
+            if real.is_empty() && sound_issues.is_empty() {
+                ui.colored_label(p.good, icons::label(icons::OK, "No problems found. This car should spawn and work."));
             }
-            for is in issues {
+            for is in &real {
                 let (g, c) = level_style(is.level);
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(c, g);
                     ui.label(&is.text);
+                    if is.fix == Some(Fix::OptimizeLiveries) {
+                        if self.optimizing.is_some() {
+                            ui.spinner();
+                            ui.label("Optimizing liveries…");
+                        } else if ui.button(icons::label(icons::SHRINK, "Optimize liveries")).on_hover_text("Shrinks the oversized livery .yft files so FiveM no longer warns about them (backups are made first)").clicked() {
+                            optimize = true;
+                        }
+                    }
                 });
             }
-            if issues.iter().any(|is| is.text.contains("Optimize liveries")) {
-                ui.add_space(4.0);
-                if self.optimizing.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Optimizing liveries…");
+            // Sound notes (Info, e.g. "linked by name", is normal and stays hidden).
+            for f in sound_issues {
+                let (g, c) = level_style(f.level);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(c, g);
+                    ui.label(&f.text);
+                    if let Some(s) = &f.suggested_sound
+                        && ui.button(icons::label(icons::FIX, &format!("Use {s}"))).on_hover_text("Changes audioNameHash in vehicles.meta (a backup is made first)").clicked()
+                    {
+                        sound_fix = Some(s.clone());
+                    }
+                });
+            }
+            if !notes.is_empty() {
+                egui::CollapsingHeader::new(format!("{} note{}", notes.len(), if notes.len() == 1 { "" } else { "s" }))
+                    .id_salt(("notes", i))
+                    .default_open(self.advanced || real.is_empty())
+                    .show(ui, |ui| {
+                        for is in notes {
+                            let (g, c) = level_style(is.level);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(c, g);
+                                ui.label(&is.text);
+                            });
+                        }
                     });
-                } else if ui.button("🪶 Optimize liveries").on_hover_text("Shrinks the oversized livery .yft files so FiveM no longer warns about them (backups are made first)").clicked() {
-                    optimize = true;
-                }
             }
         });
         if optimize {
             self.start_optimize(data, i, ctx);
         }
+        if let Some(s) = sound_fix {
+            self.fix_sound(data, i, &s, ctx);
+        }
         ui.add_space(10.0);
 
         theme::card(ui, |ui| {
-        let mods_tab = format!("Mods ({})", v.mods.len());
-        let mut tabs = vec![(Tab::Summary, "Summary"), (Tab::Model, "Model"), (Tab::Textures, "Textures"), (Tab::Mods, mods_tab.as_str()), (Tab::Files, "Files")];
+        // Icons only where they fit: six tabs with icons are wider than a small window's page.
+        let tab = |icon: &str, text: &str| if ui.available_width() > 680.0 { icons::label(icon, text) } else { text.to_string() };
+        let names = [
+            tab(icons::SUMMARY, "Summary"),
+            tab(icons::MODEL, "Model"),
+            tab(icons::TEXTURE, "Textures"),
+            tab(icons::MODS, &format!("Mods ({})", v.mods.len())),
+            tab(icons::FILE, "Files"),
+            tab(icons::CODE, "Meta XML"),
+        ];
+        let mut tabs: Vec<(Tab, &str)> = [Tab::Summary, Tab::Model, Tab::Textures, Tab::Mods, Tab::Files].into_iter().zip(names.iter().map(String::as_str)).collect();
         if self.advanced {
-            tabs.push((Tab::Meta, "Meta XML"));
+            tabs.push((Tab::Meta, &names[5]));
         }
         if self.tab == Tab::Meta && !self.advanced {
             self.tab = Tab::Summary;
@@ -624,11 +809,7 @@ impl App {
         theme::segmented(ui, &mut self.tab, &tabs);
         ui.add_space(10.0);
         match self.tab {
-            Tab::Summary => {
-                if let Some(s) = self.summary(ui, data, i) {
-                    self.fix_sound(data, i, &s, ctx);
-                }
-            }
+            Tab::Summary => self.summary(ui, data, i),
             Tab::Model => {
                 for (title, f) in [("Model", v.files.yft), ("High-detail model (_hi)", v.files.yft_hi)] {
                     self.asset_section(ui, ws, title, f, ctx);
@@ -645,54 +826,62 @@ impl App {
         }
         });
         });
+        if go_back {
+            if self.back == Some(Page::Conflicts) {
+                self.page = Page::Conflicts;
+            }
+            self.selected = None;
+            self.back = None;
+        }
+        if to_pack {
+            self.pack.add_resource(v.res);
+            self.page = Page::Packs;
+        }
     }
 
-    /// Returns a suggested engine sound when its fix button was clicked.
-    fn summary(&self, ui: &mut Ui, data: &Loaded, i: usize) -> Option<String> {
+    fn summary(&self, ui: &mut Ui, data: &Loaded, i: usize) {
         let (ws, v) = (&data.ws, &data.ws.vehicles[i]);
         let sound = data.sounds.get().map(|s| &s[i]);
         let e = ws.vehicle_entry(v);
         let size = |f: Option<FileRef>| f.map(|f| ws.file(f).size).unwrap_or(0);
+        let opt = |s: &Option<String>| s.clone().unwrap_or_else(|| "—".into());
         egui::Grid::new("summary").num_columns(2).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
-            let mut row = |k: &str, val: String| {
+            let mut row = |k: &str, val: RichText| {
                 ui.label(RichText::new(k).weak());
                 ui.label(val);
                 ui.end_row();
             };
-            let opt = |s: &Option<String>| s.clone().unwrap_or_else(|| "—".into());
-            row("Name", ws.nice_name(v));
-            row("Make", opt(&v.make));
-            row("Class", e.vehicle_class.as_deref().map(|c| pretty_enum(c, "VC_")).unwrap_or_else(|| "—".into()));
-            row("Type", e.vehicle_type.as_deref().map(|c| pretty_enum(c, "VEHICLE_TYPE_")).unwrap_or_else(|| "—".into()));
-            row("Handling", opt(&e.handling_id));
-            row("Engine sound", engine_sound(ws, sound, e.audio_name.as_deref()));
-            row("Mod kits", if v.kits.is_empty() { "—".into() } else { v.kits.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ") });
-            row("Mod options", v.mods.len().to_string());
-            row("Model file size", mb(size(v.files.yft) + size(v.files.yft_hi)));
-            row("Texture file size", mb(size(v.files.ytd) + size(v.files.ytd_hi)));
-            row("Locked (escrow)", if car_locked(ws, v) { "Yes, model files can't be opened".into() } else { "No".into() });
-            if self.advanced {
-                row("Layout", opt(&e.layout));
-                row("txdName", opt(&e.txd_name));
-                row("gameName", opt(&e.game_name));
-                row("Flags", e.flags.join(" "));
-            }
+            row("Name", ws.nice_name(v).into());
+            row("Make", opt(&v.make).into());
+            row("Class", e.vehicle_class.as_deref().map(|c| pretty_enum(c, "VC_")).unwrap_or_else(|| "—".into()).into());
+            row("Type", e.vehicle_type.as_deref().map(|c| pretty_enum(c, "VEHICLE_TYPE_")).unwrap_or_else(|| "—".into()).into());
+            row("Handling", theme::tech(opt(&e.handling_id)));
+            row(&icons::label(icons::SOUND, "Engine sound"), engine_sound(ws, sound, e.audio_name.as_deref()).into());
+            row("Mod kits", theme::tech(if v.kits.is_empty() { "—".into() } else { v.kits.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ") }));
+            row("Mod options", v.mods.len().to_string().into());
+            row("Model file size", mb(size(v.files.yft) + size(v.files.yft_hi)).into());
+            row("Texture file size", mb(size(v.files.ytd) + size(v.files.ytd_hi)).into());
+            row("Locked (escrow)", if car_locked(ws, v) { "Yes, model files can't be opened" } else { "No" }.into());
         });
-        // Sound notes (Info, e.g. "linked by name", is normal and stays hidden).
-        let mut fix = None;
-        for f in sound.into_iter().flat_map(|s| &s.issues).filter(|f| f.level != Level::Info) {
-            let (g, c) = level_style(f.level);
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(c, g);
-                ui.label(&f.text);
-                if let Some(s) = &f.suggested_sound
-                    && ui.button(format!("🔧 Use {s}")).on_hover_text("Changes audioNameHash in vehicles.meta (a backup is made first)").clicked()
-                {
-                    fix = Some(s.clone());
-                }
+        if self.advanced {
+            ui.add_space(8.0);
+            theme::adv_card(ui, "vehicles.meta", |ui| {
+                egui::Grid::new("summary_adv").num_columns(2).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
+                    let mut row = |k: &str, val: String| {
+                        ui.label(RichText::new(k).weak());
+                        ui.label(RichText::new(val).monospace());
+                        ui.end_row();
+                    };
+                    row("modelName", v.model.clone());
+                    row("audioNameHash", opt(&e.audio_name));
+                    row("layout", opt(&e.layout));
+                    row("txdName", opt(&e.txd_name));
+                    row("gameName", opt(&e.game_name));
+                    row("flags", e.flags.join(" "));
+                    row("line", format!("{} line {}", ws.resources[v.entry.res].metas[v.entry.meta].rel, e.line));
+                });
             });
         }
-        fix
     }
 
     /// Asks, then shrinks the car's oversized liveries on a worker thread; the result reloads the folder.
@@ -764,7 +953,7 @@ impl App {
                 });
             }
             Some(s) if s.status == StatsStatus::Escrow => {
-                ui.label("🔒 This file is encrypted with FiveM Asset Escrow, so its contents can't be inspected. It only loads on a server whose Keymaster account owns it.");
+                ui.label(icons::label(icons::LOCKED, "This file is encrypted with FiveM Asset Escrow, so its contents can't be inspected. It only loads on a server whose Keymaster account owns it."));
             }
             Some(s) if s.status == StatsStatus::Error => {
                 ui.colored_label(level_style(Level::Error).1, format!("Can't read this file: {}", s.error.as_deref().unwrap_or("unknown error")));
@@ -774,7 +963,7 @@ impl App {
                     if h.graphics_size > OVERSIZE || h.system_size > OVERSIZE {
                         ui.colored_label(
                             level_style(Level::Warning).1,
-                            format!("⚠ Oversized: needs {} of memory. FiveM warns above 16 MB and it can fail to load in game.", mb((h.graphics_size + h.system_size) as u64)),
+                            format!("{} Oversized: needs {} of memory. FiveM warns above 16 MB and it can fail to load in game.", icons::WARNING, mb((h.graphics_size + h.system_size) as u64)),
                         );
                     }
                     if advanced {
@@ -922,10 +1111,10 @@ fn mods(ui: &mut Ui, ws: &Workspace, v: &Vehicle) {
                 for m in list {
                     let label = m.label.as_deref().and_then(|l| ws.labels.get(l)).map(String::from).or(m.label.clone()).unwrap_or_default();
                     ui.label(if label.is_empty() { RichText::new("(no shop name)").weak() } else { RichText::new(label) });
-                    ui.code(&m.model_name);
+                    ui.label(theme::tech(&m.model_name));
                     match m.file {
-                        Some(f) if ws.file(f).escrowed => ui.label("🔒 locked"),
-                        Some(_) => ui.colored_label(theme::pal().good, "✔ file found"),
+                        Some(f) if ws.file(f).escrowed => ui.label(icons::label(icons::LOCKED, "locked")),
+                        Some(_) => ui.colored_label(theme::pal().good, icons::label(icons::OK, "file found")),
                         None => ui.label(RichText::new("no file here").weak()),
                     };
                     ui.end_row();
@@ -953,10 +1142,10 @@ fn files(ui: &mut Ui, ws: &Workspace, v: &Vehicle) {
         for (role, f) in list {
             let file = ws.file(f);
             ui.label(RichText::new(role).weak());
-            ui.label(&file.rel);
+            ui.label(theme::tech(&file.rel));
             ui.label(mb(file.size));
-            ui.label(if file.escrowed { "🔒 locked" } else { "" });
-            if ui.small_button("Show").clicked() {
+            ui.label(if file.escrowed { icons::label(icons::LOCKED, "locked") } else { String::new() });
+            if ui.small_button(icons::label(icons::REVEAL, "Show")).clicked() {
                 show_in_explorer(&ws.file_path(f));
             }
             ui.end_row();
@@ -991,44 +1180,123 @@ fn meta_xml(ui: &mut Ui, ws: &Workspace, v: &Vehicle) {
     }
 }
 
-fn overview(ui: &mut Ui, data: &Loaded) {
+/// Clashes worth a look (not Info, not the audio count) and whether any is an error.
+fn clashes(conflicts: &[Conflict]) -> (usize, bool) {
+    let real = conflicts.iter().filter(|c| c.level != Level::Info && c.kind != ConflictKind::AudioLimit);
+    real.fold((0, false), |(n, e), c| (n + 1, e || c.level == Level::Error))
+}
+
+impl App {
+    fn overview(&mut self, ui: &mut Ui, data: &Loaded) {
     let ws = &data.ws;
     let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+    let (errors, warnings) = (count(Level::Error), count(Level::Warning));
+    let (clash_count, clash_error) = clashes(&data.conflicts);
     let p = theme::pal();
+    #[derive(Clone, Copy)]
+    enum Go {
+        Problems,
+        Locked,
+        Conflicts,
+        Packs,
+        Liveries,
+        OpenFolder,
+    }
+    let mut go = None;
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
     let tiles = [
-        (ws.vehicles.len(), "cars", p.text),
-        (ws.resources.len(), "resources", p.text),
-        (ws.resources.iter().filter(|r| r.is_escrowed()).count(), "with locked files", p.text),
-        (count(Level::Error), "cars with errors", p.bad),
-        (count(Level::Warning), "cars with warnings", p.warn),
+        (ws.vehicles.len(), "cars", p.text, None),
+        (ws.resources.len(), "resources", p.text, None),
+        (ws.resources.iter().filter(|r| r.is_escrowed()).count(), "with locked files", p.text, Some(Go::Locked)),
+        (errors, "cars with errors", p.bad, Some(Go::Problems)),
+        (warnings, "cars with warnings", p.warn, Some(Go::Problems)),
+        (clash_count, "clashes", if clash_error { p.bad } else { p.warn }, Some(Go::Conflicts)),
     ];
+    // No clashes: Next steps already says all is well, so the tile would only take a row.
+    let tiles: Vec<_> = tiles.into_iter().filter(|t| t.1 != "clashes" || t.0 > 0).collect();
     // Frames don't wrap in horizontal_wrapped, so narrow windows lost the last tiles off the
     // right edge; lay them out in as many rows as the width needs (a tile is 160 wide).
     let per_row = ((ui.available_width() + 10.0) / 170.0).floor().max(1.0) as usize;
     for row in tiles.chunks(per_row) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            for &(n, what, color) in row {
-                egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(14).show(ui, |ui| {
+            for &(n, what, color, action) in row {
+                let color = if n == 0 && action.is_some() { p.text } else { color };
+                let tile = egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(theme::card_radius()).inner_margin(14).show(ui, |ui| {
                     ui.set_min_width(130.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(n.to_string()).font(theme::semibold(28.0)).color(color));
                         ui.label(theme::muted(what));
                     });
                 });
+                if let Some(a) = action.filter(|_| n > 0) {
+                    let r = ui.interact(tile.response.rect, ui.scope_id().with(("tile", what)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show them");
+                    if r.hovered() {
+                        ui.painter().rect_stroke(tile.response.rect, theme::card_radius(), egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                    }
+                    if r.clicked() {
+                        go = Some(a);
+                    }
+                }
             }
         });
     }
     ui.add_space(10.0);
+
+    // Next steps: one row per thing worth doing, each with its button.
+    theme::card(ui, |ui| {
+        theme::section(ui, None, "Next steps");
+        let audio = data.conflicts.iter().filter(|c| c.kind == ConflictKind::AudioLimit && c.level != Level::Info).map(|c| c.level).min();
+        let mut rows: Vec<(&str, egui::Color32, String, &str, Option<Go>)> = vec![];
+        if ws.vehicles.is_empty() {
+            rows.push((icons::WARNING, p.warn, "No cars found in this folder. Pick the folder that holds your car resources.".into(), "Open folder…", Some(Go::OpenFolder)));
+        }
+        if errors > 0 {
+            rows.push((icons::ERROR, p.bad, format!("{errors} car{} with errors: they may not spawn or work right.", if errors == 1 { "" } else { "s" }), "Show them", Some(Go::Problems)));
+        }
+        if warnings > 0 {
+            rows.push((icons::WARNING, p.warn, format!("{warnings} car{} with warnings worth a look.", if warnings == 1 { "" } else { "s" }), "Show them", Some(Go::Problems)));
+        }
+        if clash_count > 0 {
+            rows.push((icons::NAV_CONFLICTS, if clash_error { p.bad } else { p.warn }, format!("{clash_count} clash{} between resources (IDs, names or files used twice).", if clash_count == 1 { "" } else { "es" }), "Review", Some(Go::Conflicts)));
+        }
+        if let Some(l) = audio {
+            rows.push((icons::SOUND, level_style(l).1, "Add-on sounds are close to FiveM's limit (about 175 sound files).".into(), "Details", Some(Go::Conflicts)));
+        }
+        if !ws.vehicles.is_empty() && errors == 0 && warnings == 0 && clash_count == 0 {
+            rows.push((icons::OK, p.good, format!("Everything looks good: all {} cars passed the checks.", ws.vehicles.len()), "", None));
+        }
+        if ws.vehicles.len() > 1 {
+            rows.push((icons::NAV_PACKS, p.muted, "Merge car resources into a few tidy packs.".into(), "Open Packs", Some(Go::Packs)));
+        }
+        if self.livery.cars.as_ref().is_some_and(|c| !c.is_empty()) {
+            rows.push((icons::NAV_LIVERIES, p.muted, "Make liveries for a car from your own images.".into(), "Open Liveries", Some(Go::Liveries)));
+        }
+        egui::Grid::new("next").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            for (icon, color, text, button, action) in rows {
+                ui.label(RichText::new(icon).size(18.0).color(color));
+                ui.label(text);
+                match action {
+                    Some(a) if ui.button(RichText::new(format!("{button} {}", icons::NEXT))).clicked() => go = Some(a),
+                    _ => {}
+                }
+                ui.end_row();
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    let adv = self.advanced;
     theme::card(ui, |ui| {
     theme::section(ui, None, "Resources");
-    ui.label(theme::muted("Pick a car on the left for details. ⚠ Problems shows only the cars that need fixing. Hover a problem count to read it."));
+    ui.label(theme::muted("Pick a car on the left for its details. Hover a problem count to read it."));
     ui.add_space(6.0);
     // Only the rows on screen are drawn; fixed column widths keep them lined up while scrolling.
     let widths = [220.0, 40.0, 60.0, 80.0, 70.0];
     let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-    egui::ScrollArea::both().auto_shrink(false).show_rows(ui, row_h, ws.resources.len() + 1, |ui, range| {
-        egui::Grid::new("res").num_columns(6).striped(true).spacing([20.0, 6.0]).min_row_height(row_h - 6.0).show(ui, |ui| {
+    let height = (row_h * (ws.resources.len() + 1) as f32 + 8.0).min(ui.available_height().max(240.0));
+    egui::ScrollArea::both().auto_shrink(false).max_height(height).show_rows(ui, row_h, ws.resources.len() + 1, |ui, range| {
+        egui::Grid::new("res").num_columns(if adv { 6 } else { 5 }).striped(true).spacing([20.0, 6.0]).min_row_height(row_h - 6.0).show(ui, |ui| {
             for i in range {
                 let col = |ui: &mut Ui, c: usize, w: egui::WidgetText| {
                     let size = egui::vec2(widths.get(c).copied().unwrap_or(0.0), row_h - 6.0);
@@ -1043,16 +1311,18 @@ fn overview(ui: &mut Ui, data: &Loaded) {
                     for (c, h) in ["Resource", "Cars", "Size", "Locked files", "Problems"].into_iter().enumerate() {
                         col(ui, c, theme::caption(h).into());
                     }
-                    ui.label(theme::caption("Folder"));
+                    if adv {
+                        ui.label(theme::caption("Folder"));
+                    }
                     ui.end_row();
                     continue;
                 };
                 let i = i - 1;
                 let (cars, locked) = data.res_counts[i];
-                col(ui, 0, r.name.as_str().into());
+                col(ui, 0, theme::tech(&r.name).into());
                 col(ui, 1, cars.to_string().into());
                 col(ui, 2, mb(r.total_bytes).into());
-                col(ui, 3, if locked > 0 { format!("🔒 {locked}") } else { String::new() }.into());
+                col(ui, 3, if locked > 0 { icons::label(icons::LOCKED, &locked.to_string()) } else { String::new() }.into());
                 let issues = &data.res_issues[i];
                 match issues.iter().map(|i| i.level).min() {
                     Some(l) => {
@@ -1064,12 +1334,25 @@ fn overview(ui: &mut Ui, data: &Loaded) {
                         col(ui, 4, "".into());
                     }
                 }
-                ui.label(RichText::new(&r.category).weak());
+                if adv {
+                    ui.label(RichText::new(&r.category).monospace().weak());
+                }
                 ui.end_row();
             }
         });
     });
     });
+    });
+    match go {
+        Some(Go::Problems) => self.filter = Filter::Problems,
+        Some(Go::Locked) => self.filter = Filter::Locked,
+        Some(Go::Conflicts) => self.page = Page::Conflicts,
+        Some(Go::Packs) => self.page = Page::Packs,
+        Some(Go::Liveries) => self.page = Page::Liveries,
+        Some(Go::OpenFolder) => self.pick_folder(&ui.ctx().clone()),
+        None => {}
+    }
+    }
 }
 
 fn show_in_explorer(p: &Path) {

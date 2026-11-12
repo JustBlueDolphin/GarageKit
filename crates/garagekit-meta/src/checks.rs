@@ -22,10 +22,26 @@ pub enum Level {
 pub struct Issue {
     pub level: Level,
     pub text: String,
+    /// What GarageKit can do about it, when it can.
+    pub fix: Option<Fix>,
+}
+
+/// A fix the app offers next to an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Fix {
+    /// `fixes::optimize_liveries` on the car's oversized liveries.
+    OptimizeLiveries,
+}
+
+impl Issue {
+    fn with_fix(mut self, fix: Fix) -> Issue {
+        self.fix = Some(fix);
+        self
+    }
 }
 
 fn issue(level: Level, text: impl Into<String>) -> Issue {
-    Issue { level, text: text.into() }
+    Issue { level, text: text.into(), fix: None }
 }
 
 /// FiveM's manifest wildcards: `**` spans folders, `*` and `?` stay inside one, case-sensitive.
@@ -272,7 +288,7 @@ pub fn vehicle_issues(ws: &Workspace, v: &Vehicle) -> Vec<Issue> {
     let big = oversized_liveries(ws, v);
     if !big.is_empty() {
         let worst = big.iter().map(|l| l.memory).max().unwrap_or(0) >> 20;
-        out.push(issue(Level::Warning, format!("{} {} use up to {worst} MiB of memory each. FiveM warns about anything over 16 MiB (\"Oversized assets can and WILL lead to streaming issues\") and they can fail to show in game. Optimize liveries shrinks them to fit; a backup is made first.", big.len(), if big.len() == 1 { "livery" } else { "liveries" })));
+        out.push(issue(Level::Warning, format!("{} {} use up to {worst} MiB of memory each. FiveM warns about anything over 16 MiB (\"Oversized assets can and WILL lead to streaming issues\") and they can fail to show in game. Optimize liveries shrinks them to fit; a backup is made first.", big.len(), if big.len() == 1 { "livery" } else { "liveries" })).with_fix(Fix::OptimizeLiveries));
     }
 
     let mut metas = vec![(v.entry.res, v.entry.meta)];
