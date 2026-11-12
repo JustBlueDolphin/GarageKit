@@ -1415,3 +1415,48 @@ fn a_second_pack_build_keeps_its_spinner_until_it_finishes() {
     assert!(h.state().pack.building.is_none());
     assert!(matches!(&h.state().pack.result, Some(Ok(p)) if p[0].ends_with("second")));
 }
+
+/// Frame time of every page on a real server folder (Packs with everything ticked and checked).
+/// Run: cargo test -p garagekit --release -- --ignored page_frame_times --nocapture
+#[test]
+#[ignore = "needs GARAGEKIT_TEST_SERVER (read-only)"]
+fn page_frame_times() {
+    let _s = serial();
+    let root = &real_addons();
+    assert!(root.is_dir(), "set GARAGEKIT_TEST_SERVER to a FiveM resources folder");
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, root);
+    let time = |h: &mut H, what: &str| {
+        let frames = 20;
+        let t = Instant::now();
+        for _ in 0..frames {
+            h.step();
+        }
+        let per = t.elapsed() / frames;
+        eprintln!("{what}: {per:.2?} per frame");
+        per
+    };
+    time(&mut h, "overview");
+    click(&mut h, "📦 Packs");
+    time(&mut h, "packs, nothing ticked");
+    click(&mut h, "Select all");
+    time(&mut h, "packs, all ticked");
+    click(&mut h, "🔍 Check pack");
+    wait(&mut h, "the pack check", |a| a.pack.plan.is_some());
+    let mut worst = time(&mut h, "packs, checked");
+    eprintln!("{} selected, {} issues", h.state().pack.selected.len(), h.state().pack.plan.as_ref().unwrap().issues.len());
+    click(&mut h, "⚔ Conflicts");
+    worst = worst.max(time(&mut h, "conflicts"));
+    click(&mut h, "🎨 Liveries");
+    wait(&mut h, "the livery scan", |a| a.livery.cars.is_some());
+    worst = worst.max(time(&mut h, "liveries"));
+    h.state_mut().livering = false;
+    h.state_mut().selected = Some(0);
+    for tab in TABS {
+        h.state_mut().tab = tab;
+        h.step();
+        wait(&mut h, "file stats", |a| a.stats.values().all(Option::is_some) && a.thumbs.values().all(Option::is_some));
+        worst = worst.max(time(&mut h, "car page"));
+    }
+    assert!(worst < Duration::from_millis(30), "every page should stay smooth");
+}

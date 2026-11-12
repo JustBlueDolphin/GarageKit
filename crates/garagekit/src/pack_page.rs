@@ -20,14 +20,19 @@ pub struct PackPage {
     pub(crate) split: usize,
     pub(crate) plan: Option<PackSet>,
     /// A check running on a worker thread (big selections read many files).
-    pub(crate) checking: Option<Receiver<PackSet>>,
+    pub(crate) checking: Option<Receiver<(PackSet, Vec<u64>)>>,
+    /// Size of each pack in `plan`, read once with the check (it stats every file).
+    plan_bytes: Vec<u64>,
     pub(crate) building: Option<Receiver<Result<Vec<PathBuf>, String>>>,
     pub(crate) result: Option<Result<Vec<PathBuf>, String>>,
+    /// Per resource, worked out once per folder: has audio data files; shares its name with another listed resource.
+    sounds: Vec<bool>,
+    dup_name: Vec<bool>,
 }
 
 impl Default for PackPage {
     fn default() -> Self {
-        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, building: None, result: None }
+        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
     }
 }
 
@@ -61,8 +66,9 @@ impl PackPage {
         let ws: &Workspace = &data.ws;
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
-                Ok(set) => {
+                Ok((set, bytes)) => {
                     self.plan = Some(set);
+                    self.plan_bytes = bytes;
                     self.checking = None;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -85,15 +91,20 @@ impl PackPage {
             }
         }
         let p = theme::pal();
-        let mut per_res = vec![0usize; ws.resources.len()];
-        for v in &ws.vehicles {
-            per_res[v.res] += 1;
+        let per_res: Vec<usize> = data.res_counts.iter().map(|c| c.0).collect();
+        if self.sounds.len() != ws.resources.len() {
+            self.sounds = ws
+                .resources
+                .iter()
+                .map(|r| r.manifest.as_ref().is_some_and(|m| m.data_files.iter().any(|d| d.kind.to_ascii_uppercase().starts_with("AUDIO_"))))
+                .collect();
+            let mut count = std::collections::HashMap::new();
+            for (_, r) in ws.resources.iter().enumerate().filter(|(i, _)| per_res[*i] > 0 || self.sounds[*i]) {
+                *count.entry(&r.name).or_insert(0) += 1;
+            }
+            self.dup_name = ws.resources.iter().map(|r| count.get(&r.name).is_some_and(|&n| n > 1)).collect();
         }
-        let sounds: Vec<bool> = ws
-            .resources
-            .iter()
-            .map(|r| r.manifest.as_ref().is_some_and(|m| m.data_files.iter().any(|d| d.kind.to_ascii_uppercase().starts_with("AUDIO_"))))
-            .collect();
+        let (sounds, dup_name) = (&self.sounds, &self.dup_name);
         let mut changed = false;
         egui::Panel::left("pack_pick")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }))
@@ -131,11 +142,12 @@ impl PackPage {
                             changed = true;
                         }
                     });
-                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        for (i, r) in ws.resources.iter().enumerate() {
-                            if !shown(i, r) {
-                                continue;
-                            }
+                    // Only the rows on screen are laid out: a big server lists hundreds.
+                    let rows: Vec<usize> = (0..ws.resources.len()).filter(|&i| shown(i, &ws.resources[i])).collect();
+                    let row_h = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body)) + ui.spacing().item_spacing.y;
+                    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h - ui.spacing().item_spacing.y, rows.len(), |ui, range| {
+                        for &i in &rows[range] {
+                            let r = &ws.resources[i];
                             // Bought (escrowed) resources stay as their author shipped them.
                             let locked = r.is_escrowed();
                             let mut on = self.selected.contains(&i);
@@ -146,7 +158,7 @@ impl PackPage {
                             };
                             let mut label = format!("{}{}  ({what})", if locked { "🔒 " } else { "" }, r.name);
                             // Two copies of one resource in different folders would otherwise look the same.
-                            if ws.resources.iter().enumerate().any(|(j, o)| j != i && (per_res[j] > 0 || sounds[j]) && o.name == r.name) {
+                            if dup_name[i] {
                                 label += &format!("  ·  {}", if r.category.is_empty() { "(top folder)" } else { &r.category });
                             }
                             let resp = ui.add_enabled(!locked, egui::Checkbox::new(&mut on, label));
@@ -205,7 +217,9 @@ impl PackPage {
                         let (tx, rx) = channel();
                         let ctx = ui.ctx().clone();
                         std::thread::spawn(move || {
-                            let _ = tx.send(pack::plan(&data.ws, &sel, &name, split));
+                            let set = pack::plan(&data.ws, &sel, &name, split);
+                            let bytes = set.packs.iter().map(pack_bytes).collect();
+                            let _ = tx.send((set, bytes));
                             ctx.request_repaint();
                         });
                         self.checking = Some(rx);
@@ -215,9 +229,9 @@ impl PackPage {
                     if let Some(set) = &self.plan {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Will write").strong());
-                        for pk in &set.packs {
+                        for (i, pk) in set.packs.iter().enumerate() {
                             let what = if pk.cars.is_empty() { "engine sounds".to_string() } else { format!("{} car{}", pk.cars.len(), if pk.cars.len() == 1 { "" } else { "s" }) };
-                            ui.label(format!("📁 {}  ·  {what}  ·  {}", pk.name, mb(pack_bytes(pk))));
+                            ui.label(format!("📁 {}  ·  {what}  ·  {}", pk.name, self.plan_bytes.get(i).map(|&b| mb(b)).unwrap_or_default()));
                         }
                         if !set.issues.iter().any(|i| i.level != Level::Info) {
                             ui.colored_label(p.good, "✔ No conflicts found");
@@ -297,9 +311,12 @@ impl PackPage {
                                 ui.add(egui::TextEdit::multiline(&mut t).code_editor().desired_width(f32::INFINITY));
                             });
                             ui.collapsing(format!("{}: files to copy", pk.name), |ui| {
-                                for c in &pk.copies {
-                                    ui.label(RichText::new(format!("{}  ←  {}", c.destination, c.source.display())).monospace().small());
-                                }
+                                let h = ui.text_style_height(&egui::TextStyle::Small);
+                                egui::ScrollArea::both().id_salt(&pk.name).max_height(400.0).show_rows(ui, h, pk.copies.len(), |ui, range| {
+                                    for c in &pk.copies[range] {
+                                        ui.label(RichText::new(format!("{}  ←  {}", c.destination, c.source.display())).monospace().small());
+                                    }
+                                });
                             });
                         }
                     });
