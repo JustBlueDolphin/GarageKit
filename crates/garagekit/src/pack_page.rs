@@ -6,7 +6,7 @@ use crate::theme;
 use crate::{level_style, mb};
 use eframe::egui::{self, RichText, Ui};
 use garagekit_meta::checks::Level;
-use garagekit_meta::pack::{self, PackIssue, PackPlan, PackSet};
+use garagekit_meta::pack::{self, PackFix, PackIssue, PackPlan, PackSet};
 use garagekit_meta::workspace::Workspace;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -21,6 +21,8 @@ pub struct PackPage {
     /// How many vehicle packs to split the cars into.
     pub(crate) split: usize,
     pub(crate) plan: Option<PackSet>,
+    /// Fixes chosen for the check's errors, made in the packed copy only (leaving a resource out unticks it instead).
+    pub(crate) fixes: Vec<PackFix>,
     /// A check running on a worker thread (big selections read many files).
     pub(crate) checking: Option<Receiver<(u64, PackSet, Vec<u64>)>>,
     /// Bumped on every change to the ticks, name or split; a check result from an older one is dropped.
@@ -38,7 +40,7 @@ pub struct PackPage {
 
 impl Default for PackPage {
     fn default() -> Self {
-        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, checking: None, generation: 0, due: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
+        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, fixes: vec![], checking: None, generation: 0, due: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
     }
 }
 
@@ -81,14 +83,31 @@ impl PackPage {
         self.due = self.ready().then(|| Instant::now() + AUTO_CHECK_DELAY);
     }
 
+    /// Settles errors the chosen way and checks again at once. Leaving a resource out unticks it.
+    pub(crate) fn choose(&mut self, fixes: impl IntoIterator<Item = PackFix>) {
+        for f in fixes {
+            match f {
+                PackFix::LeaveOut { res, .. } => {
+                    self.selected.remove(&res);
+                }
+                f if !self.fixes.contains(&f) => self.fixes.push(f),
+                _ => {}
+            }
+        }
+        self.invalidate();
+        if self.ready() {
+            self.due = Some(Instant::now());
+        }
+    }
+
     /// Hundreds of resources mean thousands of files to compare: check on a worker thread.
     fn start_check(&mut self, data: &Arc<crate::Loaded>, ctx: &egui::Context) {
         let sel: Vec<usize> = self.selected.iter().copied().collect();
-        let (data, name, split, generation) = (Arc::clone(data), self.name.clone(), self.split, self.generation);
+        let (data, name, split, generation, fixes) = (Arc::clone(data), self.name.clone(), self.split, self.generation, self.fixes.clone());
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let set = pack::plan(&data.ws, &sel, &name, split);
+            let set = pack::plan_fixed(&data.ws, &sel, &name, split, &fixes);
             let bytes = set.packs.iter().map(pack_bytes).collect();
             let _ = tx.send((generation, set, bytes));
             ctx.request_repaint();
@@ -118,6 +137,8 @@ impl PackPage {
             match rx.try_recv() {
                 Ok((generation, set, bytes)) => {
                     if generation == self.generation {
+                        // Fixes that no longer change anything (their resource was unticked, say) are dropped.
+                        self.fixes.retain(|f| set.fixed.contains(f));
                         self.plan = Some(set);
                         self.plan_bytes = bytes;
                     }
@@ -291,6 +312,8 @@ impl PackPage {
                         ui.add_space(6.0);
                         ui.label(theme::muted(icons::label(icons::SELECT_ALL, "Tick resources on the left to see what the pack will contain.")));
                     }
+                    let mut pick: Vec<PackFix> = vec![];
+                    let mut undo: Option<usize> = None;
                     if let Some(set) = &self.plan {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Will write").strong());
@@ -299,7 +322,7 @@ impl PackPage {
                             ui.label(theme::tech(format!("{}  ·  {what}  ·  {}", icons::label(icons::FOLDER, &pk.name), self.plan_bytes.get(i).map(|&b| mb(b)).unwrap_or_default())));
                         }
                         if !set.issues.iter().any(|i| i.level != Level::Info) {
-                            ui.colored_label(p.good, icons::label(icons::OK, "No conflicts found"));
+                            ui.colored_label(p.good, icons::label(icons::OK, if self.fixes.is_empty() { "No conflicts found" } else { "No conflicts left" }));
                         }
                         // Errors first; notes (nothing changes in game) folded away, there can be hundreds.
                         let line = |ui: &mut Ui, is: &PackIssue| {
@@ -309,10 +332,49 @@ impl PackPage {
                                 ui.add(egui::Label::new(crate::lead_text(&is.text)).wrap());
                             });
                         };
+                        let recommended = set.recommended();
+                        if !recommended.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let n = recommended.len();
+                                if theme::accent_button(ui, &icons::label(icons::FIX, &format!("Fix {n} problem{} in the pack", if n == 1 { "" } else { "s" })))
+                                    .on_hover_text("Uses the first suggestion under each error. Only the packed copy changes; your original files are never touched.")
+                                    .clicked()
+                                {
+                                    pick.extend(recommended.iter().cloned());
+                                }
+                                ui.label(theme::muted("or pick a fix under each error"));
+                            });
+                        }
                         let mut shown: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level != Level::Info).collect();
                         shown.sort_by_key(|i| i.level);
                         for is in shown {
                             line(ui, is);
+                            if is.level == Level::Error && !is.fixes.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(22.0);
+                                    for (k, f) in is.fixes.iter().enumerate() {
+                                        let text = if k == 0 { icons::label(icons::FIX, &f.label()) } else { f.label() };
+                                        let hover = if k == 0 { "Suggested. Changes only the packed copy." } else { "Changes only the packed copy." };
+                                        if ui.add(egui::Button::new(text).small()).on_hover_text(hover).clicked() {
+                                            pick.push(f.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        if !self.fixes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Changed in the pack").strong());
+                            ui.label(theme::muted("Only the packed copy. Your original files stay as they are."));
+                            for (k, f) in self.fixes.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if theme::icon_button(ui, icons::UNDO, "Undo this change").clicked() {
+                                        undo = Some(k);
+                                    }
+                                    ui.add(egui::Label::new(theme::tech(f.done())).wrap());
+                                });
+                            }
                         }
                         let notes: Vec<&PackIssue> = set.issues.iter().filter(|i| i.level == Level::Info).collect();
                         if !notes.is_empty() {
@@ -323,6 +385,13 @@ impl PackPage {
                             });
                         }
                     }
+                    if let Some(k) = undo {
+                        self.fixes.remove(k);
+                        self.choose(std::iter::empty());
+                    }
+                    if !pick.is_empty() {
+                        self.choose(pick);
+                    }
                 });
                 ui.add_space(10.0);
 
@@ -330,7 +399,7 @@ impl PackPage {
                     theme::section(ui, Some(3), "Build");
                     let has_errors = self.plan.as_ref().is_some_and(|s| s.has_errors());
                     let can_build = self.plan.is_some() && !has_errors && self.building.is_none();
-                    let why = if has_errors { "Fix the errors above first" } else { "Check the pack first" };
+                    let why = if has_errors { "Fix the errors above first (\"Fix in the pack\" changes only the packed copy)" } else { "Check the pack first" };
                     if theme::big_accent_button(ui, &icons::label(icons::RUN, "Build pack…"), can_build).on_disabled_hover_text(why).clicked()
                         && let Some(parent) = rfd::FileDialog::new().set_title("Where should the new pack folders go?").pick_folder()
                     {
@@ -362,6 +431,13 @@ impl PackPage {
                             }
                             ui.label(RichText::new(text).color(color));
                         });
+                        let fix_all = self.plan.as_ref().map(PackSet::recommended).unwrap_or_default();
+                        if has_errors
+                            && !fix_all.is_empty()
+                            && ui.button(icons::label(icons::FIX, "Fix them in the pack")).on_hover_text("Uses the first suggestion under each error. Only the packed copy changes; your original files are never touched.").clicked()
+                        {
+                            self.choose(fix_all);
+                        }
                     }
                     match &self.result {
                         Some(Ok(paths)) => {

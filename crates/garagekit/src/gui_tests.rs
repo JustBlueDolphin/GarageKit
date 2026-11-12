@@ -1805,6 +1805,75 @@ fn page_frame_times() {
     assert!(worst < Duration::from_millis(30), "every page should stay smooth");
 }
 
+#[test]
+fn pack_errors_are_fixed_in_the_pack_copy() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    // Two cars whose different mod kits share ID 7: an error that blocks Build.
+    for (name, extra) in [("kita", ""), ("kitb", "<x/>")] {
+        let r = root.join(name);
+        write(&r.join("fxmanifest.lua"), "fx_version 'cerulean'
+game 'gta5'
+data_file 'CARCOLS_FILE' 'carcols.meta'
+data_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'
+");
+        write(&r.join("vehicles.meta"), vehicles_meta(name, &name.to_uppercase(), &format!("{name}g"), "OBEY"));
+        write(&r.join("carcols.meta"), format!("<CVehicleModelInfoVarGlobal><Kits><Item><kitName>{name}_modkit</kitName><id value=\"7\"/>{extra}</Item></Kits></CVehicleModelInfoVarGlobal>"));
+        write(&r.join(format!("stream/{name}.yft")), "RSC7");
+    }
+    let original = fs::read_to_string(root.join("kitb/carcols.meta")).unwrap();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &root);
+    click(&mut h, "Packs");
+    for name in ["kita", "kitb"] {
+        checkbox(&h, name)[0].click();
+        settle(&mut h);
+    }
+    check_pack(&mut h);
+    assert!(h.state().pack.plan.as_ref().unwrap().has_errors());
+    assert!(disabled(&h, "Build pack…"));
+    assert_has(&h, "Give kitb's mod kit ID 50000 instead of 7");
+    assert_has(&h, "Leave kitb out");
+    assert_has(&h, "Fix them in the pack");
+    snapshot(&mut h, "pack_fix_before");
+
+    // One click settles it, in the packed copy only.
+    click(&mut h, "Fix 1 problem in the pack");
+    wait(&mut h, "the check after the fix", |a| a.pack.plan.is_some());
+    assert!(!h.state().pack.plan.as_ref().unwrap().has_errors(), "{:?}", h.state().pack.plan.as_ref().unwrap().issues);
+    assert_has(&h, "Changed in the pack");
+    assert_has(&h, "kitb: mod kit 7 is 50000 in the pack");
+    assert_has(&h, "Ready to build");
+    assert!(!disabled(&h, "Build pack…"));
+    snapshot(&mut h, "pack_fix_after");
+    let ctx = h.ctx.clone();
+    let out = dir.path().join("out");
+    h.state_mut().pack.build_into(out.clone(), &ctx);
+    wait(&mut h, "the pack build", |a| a.pack.building.is_none());
+    assert!(matches!(&h.state().pack.result, Some(Ok(_))), "{:?}", h.state().pack.result);
+    let packed = fs::read_to_string(out.join("my_car_pack/data/[kitb]/carcols.meta")).unwrap();
+    assert!(packed.contains("<id value=\"50000\"/>"), "{packed}");
+    assert_eq!(fs::read_to_string(root.join("kitb/carcols.meta")).unwrap(), original, "the original is untouched");
+
+    // Undo brings the error back; accepting it instead lets the pack build too.
+    click(&mut h, icons::UNDO);
+    wait(&mut h, "the check after undo", |a| a.pack.plan.is_some());
+    assert!(h.state().pack.fixes.is_empty() && h.state().pack.plan.as_ref().unwrap().has_errors());
+    click(&mut h, "Pack it anyway (the first one wins)");
+    wait(&mut h, "the check after accepting", |a| a.pack.plan.is_some());
+    assert!(!h.state().pack.plan.as_ref().unwrap().has_errors());
+    assert_has(&h, "Packed anyway, as you chose");
+    // Leaving a resource out unticks it.
+    click(&mut h, icons::UNDO);
+    wait(&mut h, "the check after undo", |a| a.pack.plan.is_some());
+    click(&mut h, "Leave kitb out");
+    let kb = ws(&h).resources.iter().position(|r| r.name == "kitb").unwrap();
+    assert!(!h.state().pack.selected.contains(&kb));
+    wait(&mut h, "the check without kitb", |a| a.pack.plan.is_some());
+    assert!(!h.state().pack.plan.as_ref().unwrap().has_errors());
+}
+
 /// Clicks Check pack and waits for the check (it runs on a worker thread).
 #[track_caller]
 fn check_pack(h: &mut H) {

@@ -16,7 +16,13 @@
 //! One folder per input resource, named after its car. Planning reads files but never writes.
 //! Conflicts are errors that block writing; warnings are advisory. Label Lua is copied verbatim.
 
-use crate::{checks::Level, metas::MetaKind, resource::FileKind, workspace::Workspace};
+use crate::{
+    checks::Level,
+    fixes::{self, IdKind},
+    metas::{self, MetaFile, MetaKind},
+    resource::{FileKind, Resource},
+    workspace::Workspace,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -29,6 +35,47 @@ use std::{
 pub struct PackIssue {
     pub level: Level,
     pub text: String,
+    /// Ways to settle an error in the pack, the recommended one first. Empty for everything else.
+    pub fixes: Vec<PackFix>,
+}
+
+/// A way to settle a pack error. Only the packed copy changes; the original resources never do.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub enum PackFix {
+    /// Give the block in `res` a new ID or name in the pack; that resource's cars follow it.
+    Rename { kind: IdKind, res: usize, resource: String, old: String, new: String },
+    /// Build the pack without this resource.
+    LeaveOut { res: usize, resource: String },
+    /// Build anyway, as the error describes (the first copy wins, or the file stays out).
+    Accept { key: String, label: String },
+}
+
+impl PackFix {
+    /// What choosing it does, as a button label.
+    pub fn label(&self) -> String {
+        match self {
+            PackFix::Rename { kind, resource, old, new, .. } => format!("Give {resource}'s {} {} {new} instead of {old}", kind.noun(), if kind.is_name() { "name" } else { "ID" }),
+            PackFix::LeaveOut { resource, .. } => format!("Leave {resource} out"),
+            PackFix::Accept { label, .. } => label.clone(),
+        }
+    }
+
+    /// What it changed, once chosen.
+    pub fn done(&self) -> String {
+        match self {
+            PackFix::Rename { kind, resource, old, new, .. } => format!("{resource}: {} {old} is {new} in the pack", kind.noun()),
+            PackFix::LeaveOut { resource, .. } => format!("{resource} is left out"),
+            PackFix::Accept { key, label } => format!("{key}: {}", label.to_lowercase()),
+        }
+    }
+
+    /// The resource it changes or leaves out.
+    pub fn res(&self) -> Option<usize> {
+        match self {
+            PackFix::Rename { res, .. } | PackFix::LeaveOut { res, .. } => Some(*res),
+            PackFix::Accept { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,14 +112,41 @@ pub struct PackSet {
     pub name: String,
     pub packs: Vec<PackPlan>,
     pub issues: Vec<PackIssue>,
+    /// The chosen fixes that changed something in this plan.
+    pub fixed: Vec<PackFix>,
 }
 
 impl PackSet {
     pub fn has_errors(&self) -> bool {
         self.issues.iter().any(|i| i.level == Level::Error)
     }
+
+    /// The recommended fix of every error that has one, each once.
+    pub fn recommended(&self) -> Vec<PackFix> {
+        let mut out: Vec<PackFix> = vec![];
+        for f in self.issues.iter().filter(|i| i.level == Level::Error).filter_map(|i| i.fixes.first()) {
+            if !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+        out
+    }
+
     fn issue(&mut self, level: Level, text: String) {
-        self.issues.push(PackIssue { level, text });
+        self.issues.push(PackIssue { level, text, fixes: vec![] });
+    }
+
+    /// An error with ways to settle it, or a warning when one of them, accepting it, was chosen.
+    fn problem(&mut self, accepted: &HashSet<String>, text: String, fixes: Vec<PackFix>) {
+        match fixes.iter().find(|f| matches!(f, PackFix::Accept { key, .. } if accepted.contains(key))) {
+            Some(a) => {
+                if !self.fixed.contains(a) {
+                    self.fixed.push(a.clone());
+                }
+                self.issue(Level::Warning, format!("{text} Packed anyway, as you chose."));
+            }
+            None => self.issues.push(PackIssue { level: Level::Error, text, fixes }),
+        }
     }
 }
 
@@ -85,16 +159,136 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "\\r"))
 }
 
+/// The resource that defined `key` first, when `body` (from resource `ri`) defines it differently.
 /// Two resources defining one name or ID is only a conflict when the definitions differ; an identical
 /// copy (the same car in two packs) loads the same data either way. Whitespace is ignored.
-fn collision(set: &mut PackSet, seen: &mut HashMap<String, (String, String)>, key: String, owner: &str, body: &str, consequence: &str) {
+fn clash(seen: &mut HashMap<String, (usize, String)>, key: &str, ri: usize, body: &str) -> Option<usize> {
     let body: String = body.split_whitespace().collect();
-    match seen.get(&key) {
-        Some((first, b)) if *b != body => set.issue(Level::Error, format!("Duplicate {key} in {first} and {owner}, defined differently. {consequence}")),
-        Some(_) => {}
+    match seen.get(key) {
+        Some((first, b)) if *b != body => Some(*first),
+        Some(_) => None,
         None => {
-            seen.insert(key, (owner.into(), body));
+            seen.insert(key.into(), (ri, body));
+            None
         }
+    }
+}
+
+/// Reports a clash on `key` between `first` and `ri`, with ways to settle it in the pack.
+#[allow(clippy::too_many_arguments)]
+fn clash_error(set: &mut PackSet, ws: &Workspace, accepted: &HashSet<String>, key: String, first: usize, ri: usize, consequence: &str, rename: Option<PackFix>) {
+    let (a, b) = (&ws.resources[first].name, &ws.resources[ri].name);
+    let anyway = PackFix::Accept { key: key.clone(), label: "Pack it anyway (the first one wins)".into() };
+    let leave = |res: usize, name: &String| PackFix::LeaveOut { res, resource: name.clone() };
+    if first == ri {
+        // Alone, the resource already loads this way.
+        set.problem(accepted, format!("Duplicate {key} in {b}, defined differently twice. {consequence}"), vec![anyway, leave(ri, b)]);
+    } else {
+        let fixes = rename.into_iter().chain([leave(ri, b), leave(first, a), anyway]).collect();
+        set.problem(accepted, format!("Duplicate {key} in {a} and {b}, defined differently. {consequence}"), fixes);
+    }
+}
+
+/// A resource's metas with `renames` (kind, old, new) made, read again: `None` for a meta they don't
+/// touch. `None` when they touch nothing, or something can't be changed safely or reads back differently.
+fn edited_metas(r: &Resource, renames: &[(IdKind, String, String)]) -> Option<Vec<Option<MetaFile>>> {
+    let mut out = vec![];
+    for m in &r.metas {
+        let mut edits: Vec<(std::ops::Range<usize>, &str)> = vec![];
+        if m.error.is_none() {
+            let d = &m.data;
+            for (kind, old, new) in renames {
+                let blocks: Vec<(&std::ops::Range<usize>, &str)> = match kind {
+                    IdKind::Kit => d.kits.iter().filter_map(|k| k.id_raw.as_deref().filter(|raw| raw == old).map(|raw| (&k.span, raw))).collect(),
+                    IdKind::Siren | IdKind::Light => {
+                        let blocks = if *kind == IdKind::Siren { &d.sirens } else { &d.lights };
+                        blocks.iter().filter(|b| b.id.is_some_and(|i| i.to_string() == *old)).map(|b| (&b.span, old.as_str())).collect()
+                    }
+                    IdKind::HandlingName => d.handling.iter().filter(|h| h.handling_name.eq_ignore_ascii_case(old)).map(|h| (&h.span, h.handling_name.as_str())).collect(),
+                    IdKind::KitName => return None,
+                };
+                for (span, raw) in blocks {
+                    edits.push((fixes::value_range(&m.text, span, kind.tag(), raw)?, new));
+                }
+                for (at, _) in fixes::refs_to(*kind, m, old) {
+                    edits.push((at?, new));
+                }
+            }
+        }
+        if edits.is_empty() {
+            out.push(None);
+            continue;
+        }
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        if edits.windows(2).any(|w| w[1].0.end > w[0].0.start) || edits.iter().any(|(_, new)| new.is_empty() || !new.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return None;
+        }
+        let mut text = m.text.clone();
+        for (range, new) in &edits {
+            text.replace_range(range.clone(), new);
+        }
+        let again = metas::read(&m.rel, text.as_bytes());
+        let (a, b) = (&again.data, &m.data);
+        let same = a.kits.len() == b.kits.len()
+            && a.sirens.len() == b.sirens.len()
+            && a.lights.len() == b.lights.len()
+            && a.variations.len() == b.variations.len()
+            && a.handling.len() == b.handling.len()
+            && a.vehicles.len() == b.vehicles.len();
+        if again.error.is_some() || !same {
+            return None;
+        }
+        out.push(Some(again));
+    }
+    out.iter().any(Option::is_some).then_some(out)
+}
+
+/// Proposes new IDs and names that are free in the whole folder and in the pack's other changes.
+struct Proposer<'a> {
+    ws: &'a Workspace,
+    /// New values the chosen fixes already use.
+    chosen: Vec<(IdKind, String)>,
+    used: HashMap<IdKind, HashSet<u64>>,
+    names: Option<HashSet<String>>,
+    /// One proposal per block, however many clashes it is in.
+    made: HashMap<(IdKind, usize, String), Option<PackFix>>,
+}
+
+impl Proposer<'_> {
+    fn rename(&mut self, kind: IdKind, ri: usize, old: &str) -> Option<PackFix> {
+        let key = (kind, ri, old.to_string());
+        if let Some(f) = self.made.get(&key) {
+            return f.clone();
+        }
+        let fix = self.propose(kind, ri, old);
+        self.made.insert(key, fix.clone());
+        fix
+    }
+
+    fn propose(&mut self, kind: IdKind, ri: usize, old: &str) -> Option<PackFix> {
+        let (ws, chosen) = (self.ws, &self.chosen);
+        let r = ws.resources.get(ri)?;
+        let new = if kind.is_name() {
+            let names = self.names.get_or_insert_with(|| ws.handling_index.keys().cloned().chain(chosen.iter().map(|(_, n)| n.to_ascii_lowercase())).collect());
+            fixes::free_name(names, old)
+        } else {
+            let used = self.used.entry(kind).or_insert_with(|| {
+                let mut u = fixes::used_ids(ws, kind);
+                u.extend(chosen.iter().filter(|(k, _)| *k == kind).filter_map(|(_, n)| n.parse::<u64>().ok()));
+                u
+            });
+            fixes::free_id(used, kind, old.parse().ok())?.to_string()
+        };
+        edited_metas(r, &[(kind, old.to_string(), new.clone())])?;
+        match new.parse::<u64>() {
+            Ok(id) if !kind.is_name() => {
+                self.used.get_mut(&kind)?.insert(id);
+            }
+            _ => {
+                self.names.as_mut()?.insert(new.to_ascii_lowercase());
+            }
+        }
+        Some(PackFix::Rename { kind, res: ri, resource: r.name.clone(), old: old.into(), new })
     }
 }
 
@@ -169,10 +363,30 @@ struct WaveFile {
 /// Plan a pack set without writes: the cars of `resources` split into `split` vehicle packs by
 /// name (balanced by size), plus `<name>_audio` for their engine sounds. Repeated indices are ignored.
 pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> PackSet {
-    let mut set = PackSet { name: name.into(), packs: vec![], issues: vec![] };
+    plan_fixed(ws, resources, name, split, &[])
+}
+
+/// [`plan`], with the chosen `fixes` (from the issues of an earlier plan) made in the packed copy.
+/// The original resources are never changed. Fixes that no longer apply are ignored.
+pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize, chosen: &[PackFix]) -> PackSet {
+    let mut set = PackSet { name: name.into(), packs: vec![], issues: vec![], fixed: vec![] };
+    let accepted: HashSet<String> = chosen.iter().filter_map(|f| if let PackFix::Accept { key, .. } = f { Some(key.clone()) } else { None }).collect();
+    let mut renames: HashMap<usize, Vec<(IdKind, String, String)>> = HashMap::new();
+    for f in chosen {
+        if let PackFix::Rename { kind, res, old, new, .. } = f {
+            renames.entry(*res).or_default().push((*kind, old.clone(), new.clone()));
+        }
+    }
+    let mut prop = Proposer {
+        ws,
+        chosen: chosen.iter().filter_map(|f| if let PackFix::Rename { kind, new, .. } = f { Some((*kind, new.clone())) } else { None }).collect(),
+        used: HashMap::new(),
+        names: None,
+        made: HashMap::new(),
+    };
     let mut selected = HashSet::new();
     let mut ids = HashMap::new();
-    let mut streams: HashMap<String, PathBuf> = HashMap::new();
+    let mut streams: HashMap<String, (PathBuf, usize)> = HashMap::new();
     let mut folders = HashSet::new();
     let mut units: Vec<Unit> = Vec::new();
     let mut audio: Vec<AudioData> = Vec::new();
@@ -184,11 +398,17 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
             continue;
         }
         let Some(r) = ws.resources.get(ri) else {
-            set.issue(Level::Error, format!("Resource index {ri} does not exist; it was excluded."));
+            set.problem(&accepted, format!("Resource index {ri} does not exist; it was excluded."), vec![PackFix::LeaveOut { res: ri, resource: format!("resource #{ri}") }]);
             continue;
         };
+        let leave = PackFix::LeaveOut { res: ri, resource: r.name.clone() };
+        if chosen.contains(&leave) {
+            set.fixed.push(leave);
+            set.issue(Level::Info, format!("{} was left out of the pack, as you chose.", r.name));
+            continue;
+        }
         if r.escrowed_files().next().is_some() {
-            set.issue(Level::Error, format!("{} was excluded: Asset Escrow is bound to its resource name, so its encrypted files cannot work in this pack.", r.name));
+            set.problem(&accepted, format!("{} was excluded: Asset Escrow is bound to its resource name, so its encrypted files cannot work in this pack.", r.name), vec![leave]);
             continue;
         }
         // A key file with nothing encrypted (escrow can't encrypt audio, e.g. Gabz's sounds) could be
@@ -222,30 +442,56 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
         let mut used = HashSet::new();
         let mut remap: HashMap<String, String> = HashMap::new();
         let mut per_kind: HashMap<MetaKind, usize> = HashMap::new();
-        for m in &r.metas {
+        // The chosen renames that still apply, made together in this resource's packed metas.
+        let mine: Vec<(IdKind, String, String)> = renames.get(&ri).map(|v| v.iter().filter(|r1| edited_metas(r, std::slice::from_ref(*r1)).is_some()).cloned().collect()).unwrap_or_default();
+        let edited = if mine.is_empty() { None } else { edited_metas(r, &mine) };
+        if edited.is_some() {
+            for (kind, old, new) in &mine {
+                set.fixed.push(PackFix::Rename { kind: *kind, res: ri, resource: r.name.clone(), old: old.clone(), new: new.clone() });
+                set.issue(Level::Info, format!("{}: {} {old} is {new} in the pack, and its cars there follow it. The original files are unchanged.", r.name, kind.noun()));
+            }
+        }
+        for (mi, m) in r.metas.iter().enumerate() {
             if let Some(e) = &m.error {
-                set.issue(Level::Error, format!("{}/{} was left out because its XML cannot be read: {e}. Its settings will be missing.", r.name, m.rel));
+                let anyway = PackFix::Accept { key: format!("{}/{}", r.name, m.rel), label: "Pack without that file".into() };
+                set.problem(&accepted, format!("{}/{} was left out because its XML cannot be read: {e}. Its settings will be missing.", r.name, m.rel), vec![anyway, leave.clone()]);
                 continue;
             }
             for repair in &m.repairs {
                 set.issue(Level::Info, format!("{}/{}: {repair} in the packed copy.", r.name, m.rel));
             }
+            let m = edited.as_ref().and_then(|e| e[mi].as_ref()).unwrap_or(m);
             let d = &m.data;
             for v in &d.vehicles {
-                collision(&mut set, &mut ids, format!("spawn name {}", v.model_name.to_ascii_lowercase()), &r.name, span_text(&m.text, &v.span), "Only one car definition will win.");
+                let key = format!("spawn name {}", v.model_name.to_ascii_lowercase());
+                if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &v.span)) {
+                    clash_error(&mut set, ws, &accepted, key, first, ri, "Only one car definition will win.", None);
+                }
             }
             for h in &d.handling {
-                collision(&mut set, &mut ids, format!("handling name {}", h.handling_name.to_ascii_lowercase()), &r.name, span_text(&m.text, &h.span), "Cars may use the wrong handling.");
+                let key = format!("handling name {}", h.handling_name.to_ascii_lowercase());
+                if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &h.span)) {
+                    let fix = if first == ri { None } else { prop.rename(IdKind::HandlingName, ri, &h.handling_name) };
+                    clash_error(&mut set, ws, &accepted, key, first, ri, "Cars may use the wrong handling.", fix);
+                }
             }
             for k in &d.kits {
                 if let Some(id) = k.id {
-                    collision(&mut set, &mut ids, format!("mod kit id {id}"), &r.name, span_text(&m.text, &k.span), "Mod shop options may disappear or belong to another car.");
+                    let key = format!("mod kit id {id}");
+                    if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &k.span)) {
+                        let fix = if first == ri { None } else { k.id_raw.as_deref().and_then(|raw| prop.rename(IdKind::Kit, ri, raw)) };
+                        clash_error(&mut set, ws, &accepted, key, first, ri, "Mod shop options may disappear or belong to another car.", fix);
+                    }
                 }
             }
-            for (kind, entries) in [("siren", &d.sirens), ("light", &d.lights)] {
+            for (kind, word, entries) in [(IdKind::Siren, "siren", &d.sirens), (IdKind::Light, "light", &d.lights)] {
                 for e in entries {
                     if let Some(id) = e.id {
-                        collision(&mut set, &mut ids, format!("{kind} id {id}"), &r.name, span_text(&m.text, &e.span), "Cars may use the wrong lights or sirens.");
+                        let key = format!("{word} id {id}");
+                        if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &e.span)) {
+                            let fix = if first == ri { None } else { prop.rename(kind, ri, &id.to_string()) };
+                            clash_error(&mut set, ws, &accepted, key, first, ri, "Cars may use the wrong lights or sirens.", fix);
+                        }
                     }
                 }
             }
@@ -300,20 +546,25 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
             // Outside stream/ FiveM never streams a file (e.g. backups), so neither does the pack;
             // loose downloads without a manifest are the exception, their models are meant to be.
             if f.in_stream || (r.manifest.is_none() && f.kind.is_streamed()) {
-                if let Some(first) = streams.get(&f.name_lower) {
+                if let Some((first, first_res)) = streams.get(&f.name_lower) {
                     // Different sizes are different files, without reading either.
                     let same = match fs::metadata(first) {
                         Ok(m) if m.len() != f.size => Ok(false),
                         _ => fs::read(first).and_then(|a| fs::read(&src).map(|b| a == b)),
                     };
+                    let fixes = || {
+                        let keep = PackFix::Accept { key: format!("stream file {}", f.name_lower), label: "Keep the first copy".into() };
+                        let other = PackFix::LeaveOut { res: *first_res, resource: ws.resources[*first_res].name.clone() };
+                        vec![keep, leave.clone(), other]
+                    };
                     match same {
                         Ok(true) => {}
-                        Ok(false) => set.issue(Level::Error, format!("Stream file {} has different content in {} and {}. FiveM streams by filename; only the first copy was kept, so the other car may look wrong.", f.name_lower, first.display(), src.display())),
-                        Err(_) => set.issue(Level::Error, format!("Cannot compare stream file {}. Only the first copy was kept; check the source files.", src.display())),
+                        Ok(false) => set.problem(&accepted, format!("Stream file {} has different content in {} and {}. FiveM streams by filename; only the first copy was kept, so the other car may look wrong.", f.name_lower, first.display(), src.display()), fixes()),
+                        Err(_) => set.problem(&accepted, format!("Cannot compare stream file {}. Only the first copy was kept; check the source files.", src.display()), fixes()),
                     }
                     continue;
                 }
-                streams.insert(f.name_lower.clone(), src.clone());
+                streams.insert(f.name_lower.clone(), (src.clone(), ri));
                 let stem = f.name_lower.rsplit_once('.').map_or(f.name_lower.as_str(), |(s, _)| s);
                 let model = stem.strip_suffix("_hi").or_else(|| stem.strip_suffix("+hi")).unwrap_or(stem);
                 let class = if lower.contains(model) && matches!(f.kind, FileKind::Yft | FileKind::Ytd) {
@@ -422,7 +673,7 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
         set.packs.push(vehicle_pack(pack_name, chunk));
     }
     if !audio.is_empty() || !waves.is_empty() {
-        let p = audio_pack(&mut set, name, audio, waves);
+        let p = audio_pack(&mut set, &accepted, name, audio, waves);
         set.packs.push(p);
     }
     set.issues.sort_by_key(|i| i.level);
@@ -493,7 +744,7 @@ fn vehicle_pack(name: String, units: Vec<Unit>) -> PackPlan {
 
 /// `<name>_audio`: every wavepack, plus the audio data merged per kind. FiveM loads each audio data
 /// file into one of about 175 slots per kind, so merged files keep a big set under the limit.
-fn audio_pack(set: &mut PackSet, name: &str, audio: Vec<AudioData>, waves: BTreeMap<(String, usize), (String, String, Vec<WaveFile>)>) -> PackPlan {
+fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: Vec<AudioData>, waves: BTreeMap<(String, usize), (String, String, Vec<WaveFile>)>) -> PackPlan {
     use garagekit_core::formats::rel;
     let mut p = PackPlan::new(format!("{name}_audio"));
     let stem = folder_name(name);
@@ -578,22 +829,27 @@ fn audio_pack(set: &mut PackSet, name: &str, audio: Vec<AudioData>, waves: BTree
         }
     }
     // Wavepacks are found by folder name; two different ones with one name can't both load.
-    let mut kept: BTreeMap<String, (String, String, Vec<WaveFile>)> = BTreeMap::new();
-    for ((base, _), wave) in waves {
+    let mut kept: BTreeMap<String, (usize, (String, String, Vec<WaveFile>))> = BTreeMap::new();
+    for ((base, ri), wave) in waves {
         match kept.get(&base) {
             None => {
-                kept.insert(base, wave);
+                kept.insert(base, (ri, wave));
             }
-            Some(first) => {
+            Some((first_res, first)) => {
                 let same = first.2.len() == wave.2.len()
                     && wave.2.iter().all(|w| first.2.iter().any(|f| f.rest.eq_ignore_ascii_case(&w.rest) && fs::read(&f.source).ok() == fs::read(&w.source).ok()));
                 if !same {
-                    set.issue(Level::Error, format!("{} and {} both have a wavepack named {} with different sounds. The game loads wavepacks by name, so only the first was kept and the other car may sound wrong.", first.1, wave.1, wave.0));
+                    let fixes = vec![
+                        PackFix::Accept { key: format!("wavepack {base}"), label: "Keep the first copy".into() },
+                        PackFix::LeaveOut { res: ri, resource: wave.1.clone() },
+                        PackFix::LeaveOut { res: *first_res, resource: first.1.clone() },
+                    ];
+                    set.problem(accepted, format!("{} and {} both have a wavepack named {} with different sounds. The game loads wavepacks by name, so only the first was kept and the other car may sound wrong.", first.1, wave.1, wave.0), fixes);
                 }
             }
         }
     }
-    for (_, (dir, _, files)) in kept {
+    for (_, (_, (dir, _, files))) in kept {
         for w in files {
             p.copies.push(CopyFile { source: w.source, destination: format!("sfx/{dir}/{}", w.rest) });
         }
@@ -961,6 +1217,78 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         assert!(apply(&set, out.path()).is_err());
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn clashes_are_fixed_in_the_packed_copy_only() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 1);
+        fixture(t.path(), "beta", 1);
+        let edit = |f: &str, from: &str, to: &str| {
+            let p = t.path().join("beta").join(f);
+            let text = fs::read_to_string(&p).unwrap();
+            assert!(text.contains(from), "{f}: {from}");
+            fs::write(&p, text.replacen(from, to, 1)).unwrap();
+        };
+        // beta's kit, siren and handling clash with alpha's; its car points at the siren and the handling.
+        edit("carcols.meta", "<Sirens><Item><id value=\"1\"/>", "<Sirens><Item><id value=\"1\"/><x/>");
+        edit("handling.meta", "<handlingName>beta</handlingName><fMass value=\"1234\"/>", "<handlingName>alpha</handlingName><fMass value=\"999\"/>");
+        edit("vehicles.meta", "<modelName>beta</modelName>", "<modelName>beta</modelName><handlingId>alpha</handlingId>");
+        edit("carvariations.meta", "<modelName>beta</modelName>", "<modelName>beta</modelName><sirenSettings value=\"1\"/>");
+        let originals: Vec<String> = ["carcols.meta", "handling.meta", "vehicles.meta", "carvariations.meta"].iter().map(|f| fs::read_to_string(t.path().join("beta").join(f)).unwrap()).collect();
+        let ws = Workspace::load(t.path());
+        let set = plan(&ws, &[0, 1], "pack", 1);
+        assert_eq!(errors(&set).len(), 3, "{:?}", set.issues);
+        let fixes = set.recommended();
+        let renamed: BTreeSet<(String, String)> = fixes
+            .iter()
+            .map(|f| match f {
+                PackFix::Rename { res: 1, old, new, .. } => (old.clone(), new.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(renamed, BTreeSet::from([("1".into(), "50000".into()), ("1".into(), "254".into()), ("alpha".into(), "alpha_2".into())]));
+        let fixed = plan_fixed(&ws, &[0, 1], "pack", 1, &fixes);
+        assert!(errors(&fixed).is_empty(), "{:?}", fixed.issues);
+        assert_eq!(fixed.fixed.len(), 3);
+        let p = &fixed.packs[0];
+        let carcols = &p.metas["data/[beta]/carcols.meta"];
+        assert!(carcols.contains("<id value=\"50000\"/>") && carcols.contains("<id value=\"254\"/><x/>"), "{carcols}");
+        assert!(p.metas["data/[beta]/handling.meta"].contains("<handlingName>alpha_2</handlingName>"));
+        assert!(p.metas["data/[beta]/vehicles.meta"].contains("<handlingId>alpha_2</handlingId>"));
+        assert!(p.metas["data/[beta]/carvariations.meta"].contains("<sirenSettings value=\"254\"/>"));
+        assert_eq!(p.metas["data/[alpha]/carcols.meta"], fs::read_to_string(t.path().join("alpha/carcols.meta")).unwrap(), "the first keeps its own");
+        let now: Vec<String> = ["carcols.meta", "handling.meta", "vehicles.meta", "carvariations.meta"].iter().map(|f| fs::read_to_string(t.path().join("beta").join(f)).unwrap()).collect();
+        assert_eq!(now, originals, "the originals are never changed");
+        let out = tempfile::tempdir().unwrap();
+        apply(&fixed, out.path()).unwrap();
+        let again = Workspace::load(out.path());
+        let beta = again.vehicles.iter().find(|v| v.model == "beta").unwrap();
+        assert!(crate::checks::vehicle_issues(&again, beta).iter().all(|i| i.level != Level::Error));
+        // A fix that no longer applies (the clash is gone) is ignored.
+        let alone = plan_fixed(&ws, &[1], "pack", 1, &fixes);
+        assert!(alone.fixed.iter().all(|f| matches!(f, PackFix::Rename { .. })));
+    }
+
+    #[test]
+    fn errors_can_be_accepted_or_left_out() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 1);
+        fixture(t.path(), "beta", 2);
+        fs::write(t.path().join("alpha/stream/shared.ytd"), b"one").unwrap();
+        fs::write(t.path().join("beta/stream/shared.ytd"), b"two").unwrap();
+        let ws = Workspace::load(t.path());
+        let set = plan(&ws, &[0, 1], "pack", 1);
+        let e = set.issues.iter().find(|i| i.level == Level::Error).unwrap();
+        assert!(matches!(&e.fixes[0], PackFix::Accept { key, .. } if key == "stream file shared.ytd"), "{:?}", e.fixes);
+        assert!(e.fixes.contains(&PackFix::LeaveOut { res: 1, resource: "beta".into() }));
+        let kept = plan_fixed(&ws, &[0, 1], "pack", 1, &e.fixes[..1]);
+        assert!(errors(&kept).is_empty(), "{:?}", kept.issues);
+        assert!(kept.issues.iter().any(|i| i.level == Level::Warning && i.text.contains("Packed anyway")));
+        assert_eq!(kept.fixed, e.fixes[..1]);
+        let without = plan_fixed(&ws, &[0, 1], "pack", 1, &[PackFix::LeaveOut { res: 1, resource: "beta".into() }]);
+        assert!(errors(&without).is_empty());
+        assert_eq!(without.packs[0].cars, ["alpha"]);
     }
 
     #[test]

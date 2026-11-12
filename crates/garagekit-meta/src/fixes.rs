@@ -505,7 +505,7 @@ mod manifest_tests {
 }
 
 /// What an [`IdChange`] changes: a numeric ID, or a name two different definitions share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum IdKind {
     Kit,
     Siren,
@@ -532,7 +532,7 @@ impl IdKind {
     }
 
     /// The element of the block that holds what changes.
-    fn tag(self) -> &'static str {
+    pub(crate) fn tag(self) -> &'static str {
         match self {
             IdKind::Kit | IdKind::Siren | IdKind::Light => "id",
             IdKind::HandlingName => "handlingName",
@@ -615,7 +615,7 @@ fn locate(ws: &Workspace, kind: IdKind, p: &crate::conflicts::Place) -> Option<B
 
 /// The byte range of `raw` inside the `tag` child of the element at `span`: `<tag value="raw"`
 /// or `<tag>raw</tag>`. `None` when it isn't written exactly like that once.
-fn value_range(text: &str, span: &std::ops::Range<usize>, tag: &str, raw: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn value_range(text: &str, span: &std::ops::Range<usize>, tag: &str, raw: &str) -> Option<std::ops::Range<usize>> {
     if !plain_value(raw) {
         return None;
     }
@@ -689,7 +689,7 @@ fn line_change(text: &str, range: &std::ops::Range<usize>, new: &str) -> String 
 }
 
 /// IDs a kind uses anywhere in the folder (definitions and, for sirens and lights, references).
-fn used_ids(ws: &Workspace, kind: IdKind) -> std::collections::HashSet<u64> {
+pub(crate) fn used_ids(ws: &Workspace, kind: IdKind) -> std::collections::HashSet<u64> {
     let mut used = std::collections::HashSet::new();
     for m in ws.resources.iter().flat_map(|r| &r.metas) {
         let d = &m.data;
@@ -713,7 +713,7 @@ fn used_ids(ws: &Workspace, kind: IdKind) -> std::collections::HashSet<u64> {
 /// base game's low IDs; FiveM allows up to 65535.
 /// Sirens and lights are one byte unless a limit remover is used, so a byte ID gets the highest
 /// free one below 255 (the base game's own IDs are low; GarageKit doesn't know them exactly).
-fn free_id(used: &std::collections::HashSet<u64>, kind: IdKind, old: Option<u64>) -> Option<u64> {
+pub(crate) fn free_id(used: &std::collections::HashSet<u64>, kind: IdKind, old: Option<u64>) -> Option<u64> {
     let top = used.iter().copied().filter(|&i| i < 65535).max().unwrap_or(0);
     let free = |i: &u64| !used.contains(i);
     match kind {
@@ -724,7 +724,7 @@ fn free_id(used: &std::collections::HashSet<u64>, kind: IdKind, old: Option<u64>
 }
 
 /// `name_2` (or `…_2_modkit` for a kit called `…_modkit`), with the first number not taken.
-fn free_name(taken: &std::collections::HashSet<String>, name: &str) -> String {
+pub(crate) fn free_name(taken: &std::collections::HashSet<String>, name: &str) -> String {
     let (stem, tail) = match name.len().checked_sub(7) {
         Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case("_modkit") => (&name[..at], &name[at..]),
         _ => (name, ""),
@@ -883,7 +883,7 @@ pub fn plan_id_changes(ws: &Workspace, conflicts: &[&crate::conflicts::Conflict]
 }
 
 /// The places in `vm` where a car points at the block with this `raw` ID or name, with the car's model.
-fn refs_to<'a>(kind: IdKind, vm: &'a metas::MetaFile, raw: &str) -> Vec<(Option<std::ops::Range<usize>>, &'a str)> {
+pub(crate) fn refs_to<'a>(kind: IdKind, vm: &'a metas::MetaFile, raw: &str) -> Vec<(Option<std::ops::Range<usize>>, &'a str)> {
     let mut found = vec![];
     match kind {
         IdKind::Kit => {}

@@ -23,7 +23,9 @@ car and tells you, in plain English, what's wrong, why, and what that means in g
   `liveries` and `modparts`), split into as many packs as you like (`mypack_a_to_m`,
   `mypack_n_to_z`), and every engine sound in one `mypack_audio`. The sounds' audio data is merged,
   so 50 engine sounds take 1 of FiveM's audio slots instead of 50. Conflicts are checked before
-  anything is written.
+  anything is written, and fixed in the pack with one click: a clashing mod kit, siren, light or
+  handling gets a free ID or name in the packed copy (its cars follow it), or you leave a resource
+  out or keep the first copy. Your original files are never changed.
 - **Livery maker.** Pick a car, drop in your artwork (PNG, PSD, TGA, JPG, BMP, TIFF or DDS) and get
   livery `.yft` files, the `carcols.meta` entries and the mod shop names, in a new folder or straight
   into the resource.

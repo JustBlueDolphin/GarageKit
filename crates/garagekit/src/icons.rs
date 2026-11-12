@@ -53,6 +53,7 @@ icons! {
     NEXT = ICON_CHEVRON_RIGHT,
     ADD = ICON_ADD,
     MINUS = ICON_REMOVE,
+    UNDO = ICON_UNDO,
     // Things
     SOUND = ICON_VOLUME_UP,
     MODEL = ICON_VIEW_IN_AR,
