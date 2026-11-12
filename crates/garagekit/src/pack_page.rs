@@ -90,17 +90,31 @@ impl PackPage {
                     theme::section(ui, Some(1), "Pick the resources");
                     ui.label(theme::muted("Tick the car and sound resources to pack. 🔒 locked ones can't be packed."));
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Filter resources").desired_width(f32::INFINITY));
+                    let q = self.search.to_lowercase();
+                    // What the list shows, and of that what can be ticked.
+                    let shown = |i: usize, r: &garagekit_meta::resource::Resource| {
+                        (per_res[i] > 0 || sounds[i]) && (q.is_empty() || r.name.to_lowercase().contains(&q) || r.category.to_lowercase().contains(&q))
+                    };
+                    let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed()).map(|(i, _)| i).collect();
                     ui.horizontal(|ui| {
                         ui.label(theme::muted(format!("{} selected", self.selected.len())));
+                        let label = if q.is_empty() { "Select all" } else { "Select all shown" };
+                        if ui
+                            .add_enabled(!tickable.is_empty(), egui::Button::new(label).small())
+                            .on_hover_text("Ticks every resource in the list that can be packed (not the 🔒 locked ones)")
+                            .clicked()
+                        {
+                            self.selected.extend(tickable.iter().copied());
+                            changed = true;
+                        }
                         if ui.small_button("Clear").clicked() {
                             self.selected.clear();
                             changed = true;
                         }
                     });
-                    let q = self.search.to_lowercase();
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         for (i, r) in ws.resources.iter().enumerate() {
-                            if (per_res[i] == 0 && !sounds[i]) || !(q.is_empty() || r.name.to_lowercase().contains(&q) || r.category.to_lowercase().contains(&q)) {
+                            if !shown(i, r) {
                                 continue;
                             }
                             // Bought (escrowed) resources stay as their author shipped them.

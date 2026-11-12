@@ -748,6 +748,26 @@ fn pack_escrowed_resources_cannot_be_ticked() {
 }
 
 #[test]
+fn pack_select_all_skips_locked_and_follows_the_filter() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    click(&mut h, "📦 Packs");
+    click(&mut h, "Select all");
+    let locked = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
+    let rows = h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count();
+    assert_eq!(h.state().pack.selected.len(), rows - 1, "every row but the locked one");
+    assert!(!h.state().pack.selected.contains(&locked));
+    click(&mut h, "Clear");
+    h.state_mut().pack.search = "BROK".into();
+    settle(&mut h);
+    click(&mut h, "Select all shown");
+    let broken = ws(&h).resources.iter().position(|r| r.name == "broken").unwrap();
+    assert_eq!(h.state().pack.selected.iter().copied().collect::<Vec<_>>(), [broken]);
+}
+
+#[test]
 fn pack_advanced_details_and_filter() {
     let _s = serial();
     let f = fixture();
