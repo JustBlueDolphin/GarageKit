@@ -64,7 +64,7 @@ Early and in active development. It's tested against a real 325-resource server:
 reader matches CodeWalker on 29,039 files, and the livery maker and pack manager are verified by
 re-scanning their output and opening it in CodeWalker. In game (FiveM, game build 3889), liveries
 it made show up in the mod list and on the car, and a pack it merged loads every car with its
-handling, tuning parts and liveries. Please open an issue if something looks wrong, with the message
+handling, tuning parts and liveries, and an engine sound fix changes how the car sounds. Please open an issue if something looks wrong, with the message
 GarageKit showed you.
 
 Liveries are made at the size and format of the car's own livery. A few templates have unusual
