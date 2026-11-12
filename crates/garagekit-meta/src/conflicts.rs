@@ -24,6 +24,7 @@ pub enum ConflictKind {
     ModPartFile,
     TxdParent,
     VariationName,
+    AudioLimit,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Place {
@@ -462,6 +463,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
             places,
         );
     }
+    audio_limit(ws, &mut out);
     for c in &mut out {
         c.places.sort_by(|a, b| {
             (&a.res, &a.file, &a.line, &a.detail).cmp(&(&b.res, &b.file, &b.line, &b.detail))
@@ -471,6 +473,66 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
     out.sort_by(|a, b| (a.level, a.kind, &a.key).cmp(&(b.level, b.kind, &b.key)));
     out
 }
+/// Add-on audio data files FiveM loads reliably per kind. Each `AUDIO_GAMEDATA`, `AUDIO_SOUNDDATA`
+/// and `AUDIO_SYNTHDATA` file takes one slot of its kind; slot numbers are 8 bits (256) and the
+/// game itself uses part of them, so servers lose sounds from about 175-190 add-on files
+/// (citizenfx/fivem#2515, #2184, PR #4264).
+pub const AUDIO_FILE_LIMIT: usize = 175;
+const AUDIO_FILE_WARN: usize = 150;
+
+/// One finding per audio data kind in use: how many of its slots these resources take.
+fn audio_limit(ws: &Workspace, out: &mut Vec<Conflict>) {
+    for (kind, suffix, what) in [
+        ("AUDIO_GAMEDATA", "151.rel", "game data (_game.dat)"),
+        ("AUDIO_SOUNDDATA", "54.rel", "sound data (_sounds.dat)"),
+        ("AUDIO_SYNTHDATA", "10.rel", "synth data (_amp.dat)"),
+    ] {
+        let mut places = Vec::new();
+        for (ri, r) in ws.resources.iter().enumerate() {
+            let Some(m) = &r.manifest else { continue };
+            let mut seen = HashSet::new();
+            for df in m.data_files.iter().filter(|d| d.kind.eq_ignore_ascii_case(kind)) {
+                let pattern = format!("{}{suffix}", df.path).to_ascii_lowercase();
+                for f in &r.files {
+                    let rel = f.rel.to_ascii_lowercase();
+                    if crate::checks::fivem_match(&pattern, &rel) && seen.insert(rel) {
+                        places.push(Place {
+                            res: ri,
+                            file: m.file_name.clone(),
+                            line: Some(df.line as u32),
+                            detail: f.rel.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let n = places.len();
+        if n == 0 {
+            continue;
+        }
+        // Where the slots go: the biggest users first.
+        let mut per_res: HashMap<usize, usize> = HashMap::new();
+        for p in &places {
+            *per_res.entry(p.res).or_default() += 1;
+        }
+        let mut top: Vec<(usize, usize)> = per_res.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut users: Vec<String> = top.iter().take(5).map(|(r, c)| format!("{} {c}", ws.resources[*r].name)).collect();
+        if top.len() > 5 {
+            users.push(format!("{} more resources {}", top.len() - 5, top[5..].iter().map(|t| t.1).sum::<usize>()));
+        }
+        let users = format!(" Used by: {}.", users.join(", "));
+        let (level, text) = if n > AUDIO_FILE_LIMIT {
+            (Level::Error, format!("{n} add-on audio {what} files. FiveM only loads about {AUDIO_FILE_LIMIT} of each kind (256 slots, part of them used by the game); past that, some add-on engine and siren sounds go silent or play the wrong sound, with nothing in the logs. Merge your own sound resources with Packs, which combines their audio files into one of each kind, or stop the ones you don't use. Only resources you start count.{users}"))
+        } else if n > AUDIO_FILE_WARN {
+            (Level::Warning, format!("{n} add-on audio {what} files, close to FiveM's limit of about {AUDIO_FILE_LIMIT} of each kind. Past it, some add-on sounds go silent or play the wrong sound. Packs can merge your own sound resources into one file of each kind. Only resources you start count.{users}"))
+        } else {
+            (Level::Info, format!("{n} add-on audio {what} files, of about {AUDIO_FILE_LIMIT} FiveM can load of each kind ({} left). Only resources you start count.{users}", AUDIO_FILE_LIMIT - n))
+        };
+        out.push(Conflict { kind: ConflictKind::AudioLimit, level, key: format!("{n} {what} files"), text, places });
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum LevelKey {
     Error,

@@ -199,3 +199,75 @@ pub fn set_audio_name(ws: &Workspace, car: usize, sound: &str) -> io::Result<Fix
     result?;
     Ok(report(Some(backup), true))
 }
+
+/// One livery file to optimize: the file, its resource folder (backups go there, outside
+/// `stream/`) and its path inside the resource.
+#[derive(Debug, Clone)]
+pub struct LiveryFile {
+    pub path: PathBuf,
+    pub resource_root: PathBuf,
+    pub rel: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OptimizeReport {
+    /// (file, memory before, memory after)
+    pub optimized: Vec<(PathBuf, u32, u32)>,
+    /// (file, why it was left as it was)
+    pub skipped: Vec<(PathBuf, String)>,
+    pub backups: Vec<PathBuf>,
+}
+
+/// The car's oversized liveries as [`LiveryFile`]s, ready for [`optimize_liveries`] (which can run
+/// on another thread).
+pub fn livery_files(ws: &Workspace, car: usize) -> Vec<LiveryFile> {
+    let Some(v) = ws.vehicles.get(car) else { return vec![] };
+    crate::checks::oversized_liveries(ws, v)
+        .into_iter()
+        .map(|l| LiveryFile { path: l.path, resource_root: ws.resources[l.file.res].root.clone(), rel: ws.file(l.file).rel.clone() })
+        .collect()
+}
+
+/// Shrink each livery so FiveM no longer calls it oversized (`formats::shrink`). The original is
+/// copied to `<resource>/.garagekit-livery/<time>/backups/<path>.bak` first; the new file replaces it
+/// only if it still has the bytes that were read. A file that can't be shrunk is left as it was.
+pub fn optimize_liveries(files: &[LiveryFile]) -> OptimizeReport {
+    use garagekit_core::formats::shrink::{FIVEM_LIMIT, shrink_textures};
+    let run = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let mut report = OptimizeReport::default();
+    for f in files {
+        let result = (|| -> io::Result<(u32, u32, PathBuf)> {
+            let original = fs::read(&f.path)?;
+            let (shrunk, r) = shrink_textures(&original, FIVEM_LIMIT).map_err(|e| invalid(&e.to_string()))?;
+            let backup = f.resource_root.join(".garagekit-livery").join(run.to_string()).join("backups").join(format!("{}.bak", f.rel));
+            fs::create_dir_all(backup.parent().unwrap())?;
+            if backup.exists() {
+                return Err(invalid("a backup with this name already exists"));
+            }
+            fs::write(&backup, &original)?;
+            let (temp, mut temp_file) = unique_file(&f.path, "tmp")?;
+            let written = (|| {
+                temp_file.write_all(&shrunk)?;
+                temp_file.sync_all()?;
+                drop(temp_file);
+                if fs::read(&f.path)? != original {
+                    return Err(invalid("the file changed while it was being optimized; it was left alone"));
+                }
+                fs::rename(&temp, &f.path)
+            })();
+            if written.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            written?;
+            Ok((r.old_graphics, r.new_graphics, backup))
+        })();
+        match result {
+            Ok((old, new, backup)) => {
+                report.optimized.push((f.path.clone(), old, new));
+                report.backups.push(backup);
+            }
+            Err(e) => report.skipped.push((f.path.clone(), e.to_string())),
+        }
+    }
+    report
+}

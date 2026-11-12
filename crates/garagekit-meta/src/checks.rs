@@ -30,6 +30,35 @@ fn issue(level: Level, text: impl Into<String>) -> Issue {
 
 /// FiveM's manifest wildcards: `**` spans folders, `*` and `?` stay inside one, case-sensitive.
 /// A path without wildcards is a plain file lookup, case-insensitive on Windows hosts.
+/// A livery `.yft` whose memory (what FiveM reports) is over its 16 MiB warning line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OversizedLivery {
+    pub file: crate::workspace::FileRef,
+    pub path: std::path::PathBuf,
+    pub memory: u32,
+}
+
+/// The car's livery files (`VMT_LIVERY_MOD` parts) over 16 MiB of memory, each once. Reads only
+/// each file's 16-byte header.
+pub fn oversized_liveries(ws: &Workspace, v: &Vehicle) -> Vec<OversizedLivery> {
+    use garagekit_core::formats::{HeaderPeek, peek_header, shrink::FIVEM_LIMIT};
+    let mut out: Vec<OversizedLivery> = Vec::new();
+    for m in &v.mods {
+        let Some(f) = m.file else { continue };
+        if !m.mod_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("VMT_LIVERY_MOD")) || out.iter().any(|o| o.file == f) {
+            continue;
+        }
+        let path = ws.file_path(f);
+        if let Ok(HeaderPeek::Rsc7 { system_size, graphics_size, .. }) = peek_header(&path) {
+            let memory = system_size.max(graphics_size);
+            if memory > FIVEM_LIMIT {
+                out.push(OversizedLivery { file: f, path, memory });
+            }
+        }
+    }
+    out
+}
+
 pub fn fivem_match(pattern: &str, path: &str) -> bool {
     let p = normalize_rel(pattern);
     if !p.contains(['*', '?']) {
@@ -238,6 +267,12 @@ pub fn vehicle_issues(ws: &Workspace, v: &Vehicle) -> Vec<Issue> {
     }
     if !other.is_empty() {
         out.push(issue(Level::Info, format!("{} mod part(s) aren't in these resources: {}. Fine if they're base-game parts or \"remove part\" options.", other.len(), list(&other))));
+    }
+
+    let big = oversized_liveries(ws, v);
+    if !big.is_empty() {
+        let worst = big.iter().map(|l| l.memory).max().unwrap_or(0) >> 20;
+        out.push(issue(Level::Warning, format!("{} {} use up to {worst} MiB of memory each. FiveM warns about anything over 16 MiB (\"Oversized assets can and WILL lead to streaming issues\") and they can fail to show in game. Optimize liveries shrinks them to fit; a backup is made first.", big.len(), if big.len() == 1 { "livery" } else { "liveries" })));
     }
 
     let mut metas = vec![(v.entry.res, v.entry.meta)];

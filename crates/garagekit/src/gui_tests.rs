@@ -699,7 +699,8 @@ fn pack_select_check_and_build() {
 
     click(&mut h, "🔍 Check pack");
     assert!(h.state().pack.plan.is_some());
-    assert_has(&h, "merged meta files");
+    assert_has(&h, "Will write");
+    assert_has(&h, "📁 gk_test_pack");
     assert!(!disabled(&h, "▶  Build pack…"));
 
     // The button opens a folder dialog; drive the same build with a temp folder instead.
@@ -708,7 +709,7 @@ fn pack_select_check_and_build() {
     h.state_mut().pack.build_into(out.clone(), &ctx);
     wait(&mut h, "the pack build", |a| a.pack.building.is_none());
     match &h.state().pack.result {
-        Some(Ok(p)) => assert_eq!(p, &out.join("gk_test_pack")),
+        Some(Ok(p)) => assert_eq!(p, &[out.join("gk_test_pack")]),
         other => panic!("build failed: {other:?}"),
     }
     assert_has(&h, "✔ Pack written to");
@@ -719,7 +720,7 @@ fn pack_select_check_and_build() {
     checkbox(&h, "missing")[0].click();
     settle(&mut h);
     assert!(h.state().pack.plan.is_none() && h.state().pack.result.is_none());
-    assert!(disabled(&h, "🔍 Check pack"), "one resource isn't a pack");
+    assert!(!disabled(&h, "🔍 Check pack"), "one resource can be packed or split on its own");
 }
 
 #[test]
@@ -762,9 +763,9 @@ fn pack_advanced_details_and_filter() {
     h.state_mut().advanced = true;
     settle(&mut h);
     click(&mut h, "🔍 Check pack");
-    assert_has(&h, "Generated fxmanifest.lua");
-    click(&mut h, "Generated fxmanifest.lua");
-    click(&mut h, "Files to copy");
+    assert_has(&h, "my_car_pack: generated fxmanifest.lua");
+    click(&mut h, "my_car_pack: generated fxmanifest.lua");
+    click(&mut h, "my_car_pack: files to copy");
     assert!(has(&h, "fx_version"), "manifest text shown");
 }
 
@@ -1382,14 +1383,14 @@ fn a_second_pack_build_keeps_its_spinner_until_it_finishes() {
     loaded(&mut h, &f.root);
     click(&mut h, "📦 Packs");
     // The first build's result is still on screen when the second one starts.
-    h.state_mut().pack.result = Some(Ok(f.work.join("first")));
+    h.state_mut().pack.result = Some(Ok(vec![f.work.join("first")]));
     let (tx, rx) = channel();
     h.state_mut().pack.building = Some(rx);
     settle(&mut h);
     assert!(h.state().pack.building.is_some(), "still writing");
     assert_has(&h, "Writing…");
-    tx.send(Ok(f.work.join("second"))).unwrap();
+    tx.send(Ok(vec![f.work.join("second")])).unwrap();
     settle(&mut h);
     assert!(h.state().pack.building.is_none());
-    assert!(matches!(&h.state().pack.result, Some(Ok(p)) if p.ends_with("second")));
+    assert!(matches!(&h.state().pack.result, Some(Ok(p)) if p[0].ends_with("second")));
 }

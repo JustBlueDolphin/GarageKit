@@ -118,6 +118,8 @@ struct App {
     thumbs_car: Option<usize>,
     thumbs_tx: Sender<(PathBuf, Vec<(String, egui::ColorImage)>)>,
     thumbs_rx: Receiver<(PathBuf, Vec<(String, egui::ColorImage)>)>,
+    /// Liveries being optimized on a worker thread.
+    optimizing: Option<Receiver<garagekit_meta::fixes::OptimizeReport>>,
 }
 
 impl App {
@@ -148,6 +150,7 @@ impl App {
             thumbs_car: None,
             thumbs_tx,
             thumbs_rx,
+            optimizing: None,
         };
         theme::install(&cc.egui_ctx);
         if let Some(s) = cc.storage {
@@ -266,6 +269,24 @@ impl eframe::App for App {
                     self.load_failed = true;
                 }
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.optimizing {
+            let done = match rx.try_recv() {
+                Ok(r) => Some(Ok(r)),
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = done {
+                self.optimizing = None;
+                let msg = match result {
+                    Ok(r) => optimize_message(&r),
+                    Err(()) => "Optimizing stopped unexpectedly. Files that were already done have backups; the rest were not changed.".into(),
+                };
+                rfd::MessageDialog::new().set_title("Optimize liveries").set_description(msg).show();
+                if let Some(f) = self.folder.clone() {
+                    self.open(f, &ctx);
+                }
             }
         }
         while let Ok((p, imgs)) = self.thumbs_rx.try_recv() {
@@ -556,6 +577,7 @@ impl App {
         ui.add_space(10.0);
 
         let issues = &data.issues[i];
+        let mut optimize = false;
         theme::card(ui, |ui| {
             let errors = issues.iter().filter(|i| i.level == Level::Error).count();
             theme::section(ui, None, &match (errors, issues.len()) {
@@ -573,7 +595,21 @@ impl App {
                     ui.label(&is.text);
                 });
             }
+            if issues.iter().any(|is| is.text.contains("Optimize liveries")) {
+                ui.add_space(4.0);
+                if self.optimizing.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Optimizing liveries…");
+                    });
+                } else if ui.button("🪶 Optimize liveries").on_hover_text("Shrinks the oversized livery .yft files so FiveM no longer warns about them (backups are made first)").clicked() {
+                    optimize = true;
+                }
+            }
         });
+        if optimize {
+            self.start_optimize(data, i, ctx);
+        }
         ui.add_space(10.0);
 
         theme::card(ui, |ui| {
@@ -657,6 +693,34 @@ impl App {
             });
         }
         fix
+    }
+
+    /// Asks, then shrinks the car's oversized liveries on a worker thread; the result reloads the folder.
+    fn start_optimize(&mut self, data: &Loaded, i: usize, ctx: &egui::Context) {
+        let files = garagekit_meta::fixes::livery_files(&data.ws, i);
+        if files.is_empty() {
+            return;
+        }
+        let car = data.ws.nice_name(&data.ws.vehicles[i]);
+        let ok = rfd::MessageDialog::new()
+            .set_title("Optimize liveries")
+            .set_description(format!(
+                "Shrink {} oversized {} of {car} so FiveM no longer warns about them?\n\nThe livery textures are made smaller (usually 4096 → 2048 px) until each file needs 16 MiB or less. Every original is backed up to .garagekit-livery in its resource folder first.",
+                files.len(),
+                if files.len() == 1 { "livery" } else { "liveries" }
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if ok != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(garagekit_meta::fixes::optimize_liveries(&files));
+            ctx.request_repaint();
+        });
+        self.optimizing = Some(rx);
     }
 
     /// Writes a suggested engine sound into the car's vehicles.meta after asking, then reloads.
@@ -1010,6 +1074,32 @@ fn overview(ui: &mut Ui, data: &Loaded) {
 
 fn show_in_explorer(p: &Path) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+}
+
+/// Plain-English result of optimizing liveries.
+fn optimize_message(r: &garagekit_meta::fixes::OptimizeReport) -> String {
+    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut msg = String::new();
+    if !r.optimized.is_empty() {
+        msg += &format!("Optimized {} {}:\n", r.optimized.len(), if r.optimized.len() == 1 { "livery" } else { "liveries" });
+        for (p, old, new) in r.optimized.iter().take(12) {
+            msg += &format!("  {}: {} MiB → {} MiB\n", name(p), old >> 20, new >> 20);
+        }
+        if r.optimized.len() > 12 {
+            msg += &format!("  and {} more\n", r.optimized.len() - 12);
+        }
+        if let Some(b) = r.backups.first().and_then(|b| b.ancestors().find(|a| a.file_name().is_some_and(|n| n == "backups"))) {
+            msg += &format!("\nOriginals are backed up in {}\n", b.display());
+        }
+        msg += "\nRestart the resource (or the server) to load them.";
+    }
+    if !r.skipped.is_empty() {
+        msg += &format!("\n\nLeft as they were ({}):\n", r.skipped.len());
+        for (p, why) in r.skipped.iter().take(8) {
+            msg += &format!("  {}: {why}\n", name(p));
+        }
+    }
+    msg
 }
 
 fn mb(bytes: u64) -> String {

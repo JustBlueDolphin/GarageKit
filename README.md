@@ -13,15 +13,24 @@ car and tells you, in plain English, what's wrong, why, and what that means in g
 - **Server-wide conflicts.** Mod kit IDs, siren and light setting IDs, kit names, handling names,
   stream files and mod parts that clash between resources, with every place each one comes from.
 - **Engine sounds.** Which sound each car really uses, including sound packs that link by name, and
-  sound names that don't exist on your server.
+  sound names that don't exist on your server. It also counts your add-on audio files: FiveM only
+  loads about 175 of each kind, and past that engine sounds go silent or play the wrong sound.
 - **Models and textures.** Detail levels, vertices and triangles, breakable parts (fragment count),
   bones, glass, lights, and every texture with a thumbnail, size, format, mipmaps and memory use.
   Oversized assets are flagged.
-- **Pack manager.** Merge several car resources into one, so your server starts fewer resources,
-  with conflict checks before anything is written.
+- **Pack manager.** Pack your car and sound resources into a few tidy ones, laid out like the big
+  vehicle packs: one `[car]` folder per car (`data/[car]/` for its metas, `stream/[car]/model`,
+  `liveries` and `modparts`), split into as many packs as you like (`mypack_a_to_m`,
+  `mypack_n_to_z`), and every engine sound in one `mypack_audio`. The sounds' audio data is merged,
+  so 50 engine sounds take 1 of FiveM's audio slots instead of 50. Conflicts are checked before
+  anything is written.
 - **Livery maker.** Pick a car, drop in your artwork (PNG, PSD, TGA, JPG, BMP, TIFF or DDS) and get
   livery `.yft` files, the `carcols.meta` entries and the mod shop names, in a new folder or straight
   into the resource.
+- **Oversized liveries, fixed.** A 4096 px livery needs 32 MiB of memory and a 6000 px one 64 MiB,
+  so FiveM warns "Oversized assets can and WILL lead to streaming issues". GarageKit flags them on
+  each car, and **Optimize liveries** shrinks them to fit under 16 MiB (most become 2048 px, using
+  the livery's own smaller version, so nothing is re-compressed). Originals are backed up first.
 - **Beginner friendly, with an Advanced mode** for raw meta XML, handling values, file versions and
   memory segments. Dark and light themes.
 

@@ -33,7 +33,27 @@ for the Liveries page's behaviour.
   (largest exact chain inside the old pixel data; only width/height/stride/mip count change in the
   Texture struct). `livery_odd_sizes` example: 38 of 38 such textures on the real server rewritten and
   re-exported by CodeWalker (`oracle.exe --dds`) byte-identical; `livery_e2e` passes on 4000 and 6000 px cars.
-- Packs: 200 random sets; 122 built + rescanned clean, 78 correctly refused (real conflicts).
+- Packs (`pack::plan(ws, resources, name, split)` -> `PackSet`): Gabz-style layout, one `[car]` folder per
+  input (`data/[car]/` metas kept verbatim + label Lua, `stream/[car]/{model,liveries,modparts}`), wildcard
+  manifest, split into N contiguous packs by name and size (`name_a_to_m`, or `name_1..N` when ranges
+  repeat), all sounds in `name_audio`. `apply` writes all packs or none. `pack_mass`: 200 random sets
+  (every third split 2-3 ways), 0 failures, no new car issues.
+- Oversized liveries: `checks::oversized_liveries` (header peek, > 16 MiB) gives a car health warning;
+  `fixes::optimize_liveries` runs `formats::shrink::shrink_textures` (graphics segment rebuilt with
+  CodeWalker's AssignPositions2 page layout; only texture pixels may live there, else refused; exact
+  layouts keep their own lower mips byte for byte, odd ones are resampled + re-encoded), backups in
+  `.garagekit-livery/<run>/backups/`. `shrink_check`: all 254 oversized liveries on the real server
+  (241 x 32 MiB, 13 x 64 MiB) -> 8 MiB, CodeWalker DDS export identical. On a test server, the 22
+  "uses 32/64 MiB of physical memory" warnings for gk_test_1 are gone after optimizing.
+- Add-on audio limit: FiveM gives each AUDIO_GAMEDATA/SOUNDDATA/SYNTHDATA file one 8-bit slot per kind
+  (256 incl. the base game; sounds break from ~175-190 add-on files, citizenfx/fivem#2515, PR #4264).
+  `conflicts` reports the count (AudioLimit). Packs merge audio .rel files per kind (`formats::rel`):
+  `rel::group` puts files that define an object differently into later files in load order, a file's own
+  duplicate entries are kept as they are, and `.nametable` sidecars are joined. Escrowed resources (any
+  `.fxap`, even audio-only ones like Gabz's, whose files escrow can't encrypt) are left as they are, by the
+  user's choice; the AudioLimit finding names the biggest slot users ("gb_vehicles_audio 71").
+  `rel_roundtrip`: 974 real .rel files byte-identical; `rel_merge_check` (both servers): every file merged
+  per kind, CodeWalker (`oracle.exe --relitems`) reads every item identically. Gabz audio: 71+71 -> 2+2.
 - GUI: 27 headless kittest tests; 10 GUI bugs fixed.
 
 ## Done on 2026-11-11 (second session)
@@ -46,8 +66,8 @@ for the Liveries page's behaviour.
   compact folder card, Textures tab shows real mip-chain memory. GUI tests use their own cache folder.
 
 ## Next steps (in order)
-1. Act on the review of `2f8354d..HEAD` (if any findings remain open; see git log).
-2. In-game test on the user's FiveM server (ask before launching anything): a made livery, a merged pack, a sound fix.
-3. Done: history squashed, v0.1.0 and v0.1.1 released (pre-releases until the in-game test). CI (`.github/workflows/ci.yml`) tests and builds with MSVC on windows-latest.
+1. Release v0.1.2 (audio limit info, Gabz-style packs with splitting, livery optimizer) when the user asks.
+2. In-game tests done: made liveries, merged packs, the sound fix, split packs with merged audio, optimized liveries. Not yet heard by ear: merged engine sounds.
+3. CI workflow (`.github/workflows/ci.yml`, tests + build with MSVC) is a local commit; pushing it needs `gh auth refresh -h github.com -s workflow`.
 4. Known gaps: legacy sub-4x4 mip tails keep old bytes; kit IDs > 65535 flagged as errors (not verified in game);
    clippy isn't installed for the gnu toolchain; `theme::toggle` has no accessible name.

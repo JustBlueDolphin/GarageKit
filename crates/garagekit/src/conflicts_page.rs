@@ -10,6 +10,11 @@ use ConflictKind::*;
 
 const GROUPS: &[(ConflictKind, &str, &str)] = &[
     (
+        AudioLimit,
+        "Add-on audio limit",
+        "FiveM loads only about 175 add-on audio files of each kind; past that, engine and siren sounds go silent or play the wrong sound. Packs can merge sound resources.",
+    ),
+    (
         ModKitId,
         "Mod kit IDs",
         "Different kits sharing an ID can give cars the wrong tuning parts or hide their tuning options.",

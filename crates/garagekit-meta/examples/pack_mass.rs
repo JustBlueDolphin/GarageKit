@@ -105,7 +105,9 @@ fn main() {
             ids.iter().map(|i| ws.resources[*i].clone()).collect(),
         );
         let baseline = problems(&selected);
-        let plan = pack::plan(&ws, &ids, "masspack");
+        // Every third case is split into two or three packs.
+        let split = 1 + case % 3;
+        let plan = pack::plan(&ws, &ids, "masspack", split);
         conflicts += plan
             .issues
             .iter()
@@ -129,14 +131,18 @@ fn main() {
         let result = (|| -> Result<(), String> {
             pack::apply(&plan, &out).map_err(|e| e.to_string())?;
             assert!(pack::apply(&plan, &out).is_err());
+            let vehicle_packs = plan.packs.iter().filter(|p| !p.name.ends_with("_audio")).count();
+            let with_cars = ws.vehicles.iter().any(|v| ids.contains(&v.res));
+            if with_cars && (vehicle_packs == 0 || vehicle_packs > split) {
+                return Err(format!("asked for {split} vehicle packs, got {vehicle_packs}"));
+            }
             let got = Workspace::load(&out);
             cars += got.vehicles.len();
-            copied += plan.copies.len();
-            for copy in &plan.copies {
-                assert_eq!(
-                    fs::read(&copy.source).unwrap(),
-                    fs::read(out.join(&copy.destination)).unwrap()
-                );
+            for p in &plan.packs {
+                copied += p.copies.len();
+                for copy in &p.copies {
+                    assert_eq!(fs::read(&copy.source).unwrap(), fs::read(out.join(&p.name).join(&copy.destination)).unwrap());
+                }
             }
             let expected: BTreeSet<_> = ws
                 .vehicles
@@ -180,30 +186,34 @@ fn main() {
                     writeln!(log, "NEW_ISSUES case={case} model={model}: {extra:?}").unwrap();
                 }
             }
-            let parsed = manifest::parse("fxmanifest.lua", &plan.manifest);
-            for d in parsed.data_files {
-                if !d.path.contains(['*', '?'])
-                    && !out.join(&d.path).is_file()
-                    && !out.join(format!("{}151.rel", d.path)).is_file()
-                    && !out.join(format!("{}54.rel", d.path)).is_file()
-                    && !out.join(format!("{}10.rel", d.path)).is_file()
-                    && !out.join(&d.path).is_dir()
-                {
-                    return Err(format!("missing data_file {}", d.path));
+            for p in &plan.packs {
+                let root = out.join(&p.name);
+                let parsed = manifest::parse("fxmanifest.lua", &p.manifest);
+                for d in parsed.data_files {
+                    if !d.path.contains(['*', '?'])
+                        && !root.join(&d.path).is_file()
+                        && !root.join(format!("{}151.rel", d.path)).is_file()
+                        && !root.join(format!("{}54.rel", d.path)).is_file()
+                        && !root.join(format!("{}10.rel", d.path)).is_file()
+                        && !root.join(&d.path).is_dir()
+                    {
+                        return Err(format!("{}: missing data_file {}", p.name, d.path));
+                    }
                 }
             }
             // Delete a temporary source between planning and applying, never a real source.
             let mut broken = plan.clone();
             let source = run.path().join("vanishing.bin");
             fs::write(&source, b"gone").unwrap();
-            broken.copies.push(pack::CopyFile {
+            let last = broken.packs.len() - 1;
+            broken.packs[last].copies.push(pack::CopyFile {
                 source: source.clone(),
                 destination: "vanishing.bin".into(),
             });
             fs::remove_file(source).unwrap();
             let failout = run.path().join("failed");
             assert!(pack::apply(&broken, &failout).is_err());
-            assert!(!failout.exists());
+            assert!(!failout.exists() || fs::read_dir(&failout).unwrap().next().is_none(), "a failed set leaves nothing behind");
             assert!(!fs::read_dir(run.path()).unwrap().any(|e| {
                 e.unwrap()
                     .file_name()
