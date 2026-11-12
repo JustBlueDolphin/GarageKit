@@ -1,6 +1,6 @@
 [package]
 name = "garagekit"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JustBlueDolphin/GarageKit"
@@ -8,9 +8,9 @@ repository = "https://github.com/JustBlueDolphin/GarageKit"
 [dependencies]
 eframe = { version = "0.37.0", features = ["persistence"] }
 egui = "0.37.0"
-garagekit-core = { version = "0.1.1", path = "../garagekit-core" }
+garagekit-core = { version = "0.1.2", path = "../garagekit-core" }
 rfd = "0.18.0"
-garagekit-meta = { version = "0.1.1", path = "../garagekit-meta" }
+garagekit-meta = { version = "0.1.2", path = "../garagekit-meta" }
 garagekit-livery = { path = "../garagekit-livery" }
 rayon = "1.12.0"
 
