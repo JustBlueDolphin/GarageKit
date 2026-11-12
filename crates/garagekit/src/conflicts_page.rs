@@ -99,6 +99,16 @@ pub struct ConflictsPage {
     show_info: bool,
     kind: Option<ConflictKind>,
     selected: Option<usize>,
+    /// Clashes the user asked to fix (indices into the conflicts), for the app to open a review.
+    pub fix: Option<Vec<usize>>,
+    /// Clashes with at least one change GarageKit can make, worked out once per scan (it reads
+    /// files), keyed by the scan's conflict list.
+    fixable: Option<((usize, usize), Vec<usize>)>,
+    /// Resource folders GarageKit doesn't count (set by the app), and one to count again.
+    pub skipped: Vec<std::path::PathBuf>,
+    pub unskip: Option<std::path::PathBuf>,
+    /// The user asked to merge sounds on the Packs page.
+    pub open_packs: bool,
 }
 
 impl ConflictsPage {
@@ -106,8 +116,40 @@ impl ConflictsPage {
     pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], advanced: bool) -> Option<usize> {
         let mut open_car = None;
         let p = theme::pal();
-        ui.label(RichText::new("Conflicts between your resources").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
+        let key = (conflicts.as_ptr() as usize, conflicts.len());
+        if self.fixable.as_ref().is_none_or(|(k, _)| *k != key) {
+            use garagekit_meta::fixes::{clash_pairs, copy_skips, id_fix_kind, plan_id_changes};
+            let can = |c: &Conflict| {
+                (id_fix_kind(c).is_some() && plan_id_changes(ws, &[c]).iter().any(Result::is_ok)) || (c.level != Level::Info && !copy_skips(ws, clash_pairs(c)).is_empty())
+            };
+            self.fixable = Some((key, (0..conflicts.len()).filter(|&i| can(&conflicts[i])).collect()));
+        }
+        let fixable = self.fixable.as_ref().map(|(_, f)| f.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Conflicts between your resources").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
+            if !fixable.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = crate::icons::label(crate::icons::FIX, &format!("Fix {} clash{}…", crate::thousands(fixable.len() as u64), if fixable.len() == 1 { "" } else { "es" }));
+                    if theme::accent_button(ui, &label).on_hover_text("New IDs or names for clashing kits, sirens, lights and handlings, and copies GarageKit can stop counting. You see every change and pick which to make.").clicked() {
+                        self.fix = Some(fixable.clone());
+                    }
+                });
+            }
+        });
         ui.label(theme::muted("Review clashes and see which resources and cars are affected."));
+        if !self.skipped.is_empty() {
+            egui::CollapsingHeader::new(format!("Not counted: {} cop{}", self.skipped.len(), if self.skipped.len() == 1 { "y" } else { "ies" })).id_salt("skipped").show(ui, |ui| {
+                ui.label(theme::muted("GarageKit leaves these folders out of every check. Their files are untouched."));
+                for path in &self.skipped {
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::icons::label(crate::icons::RELOAD, "Count again")).clicked() {
+                            self.unskip = Some(path.clone());
+                        }
+                        ui.add(egui::Label::new(theme::tech(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"))).truncate());
+                    });
+                }
+            });
+        }
         ui.add_space(10.0);
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(crate::icons::label(crate::icons::SEARCH, "Filter by name, ID or resource")).desired_width(ui.available_width()));
         theme::toggle_labeled(ui, &mut self.show_info, "Show info");
@@ -151,6 +193,9 @@ impl ConflictsPage {
                                 }
                             }
                             ui.label(theme::muted(*explanation));
+                            if *kind == AudioLimit && ui.button(crate::icons::label(crate::icons::NAV_PACKS, "Merge sounds in Packs")).on_hover_text("Packs combines your sound resources' audio files into one of each kind").clicked() {
+                                self.open_packs = true;
+                            }
                             egui::ScrollArea::vertical().id_salt((kind, "findings")).max_height(240.0)
                                 .show_rows(ui, 28.0, indices.len(), |ui, rows| {
                                     for row in rows {
@@ -166,7 +211,14 @@ impl ConflictsPage {
                             if let Some(i) = self.selected.filter(|i| indices.contains(i)) {
                                 let c = &conflicts[i];
                                 ui.separator();
-                                ui.label(RichText::new(&c.text).strong());
+                                ui.horizontal(|ui| {
+                                    let fix = fixable.contains(&i);
+                                    let w = (ui.available_width() - if fix { 110.0 } else { 0.0 }).max(160.0);
+                                    ui.add_sized([w, 0.0], egui::Label::new(RichText::new(&c.text).strong()).wrap());
+                                    if fix && ui.button(crate::icons::label(crate::icons::FIX, "Fix…")).on_hover_text("Shows what would change; nothing is written until you say yes").clicked() {
+                                        self.fix = Some(vec![i]);
+                                    }
+                                });
                                 ui.label(theme::caption("Resources and cars affected"));
                                 egui::ScrollArea::vertical().id_salt((kind, "places")).max_height(160.0)
                                     .show_rows(ui, 28.0, c.places.len(), |ui, rows| {

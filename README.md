@@ -31,6 +31,12 @@ car and tells you, in plain English, what's wrong, why, and what that means in g
   so FiveM warns "Oversized assets can and WILL lead to streaming issues". GarageKit flags them on
   each car, and **Optimize liveries** shrinks them to fit under 16 MiB (most become 2048 px, using
   the livery's own smaller version, so nothing is re-compressed). Originals are backed up first.
+- **Fixes you approve one by one.** Fix buttons on a car and on the Conflicts page open a list of
+  every change GarageKit would make, with the exact lines it would write. Untick what you don't
+  want, then Apply. It shrinks oversized liveries, sets an engine sound, adds missing metas to the
+  fxmanifest (or creates one), gives clashing mod kits, sirens and lights free IDs, renames shared
+  handling and kit names (the resource's cars follow), and can stop counting a resource that is
+  only a copy of another (that one changes no files).
 - **Beginner friendly, with an Advanced mode** for raw meta XML, handling values, file versions and
   memory segments. Dark and light themes.
 
@@ -61,11 +67,12 @@ Or build it from source:
 1. Click **Open folder…** and pick your `resources` folder, a car pack or one car.
 2. The overview lists **Next steps**, most urgent first. The one orange button is always the next
    thing to do (for example **Show the 12 cars** with errors).
-3. Pick a car on the left. Its health check is at the top, with a fix button where GarageKit can fix
-   it. The tabs show the model, textures, mod parts and files. The **errors**, **warnings** and
+3. Pick a car on the left. Its health check is at the top, with **Fix N problems…** where GarageKit
+   can fix them: you see each change and tick the ones you want. The tabs show the model, textures, mod parts and files. The **errors**, **warnings** and
    **locked** chips above the list filter it.
 4. **Packs** merges resources and **Liveries** is the livery maker; both walk you through numbered
-   steps. **Conflicts** lists everything that clashes between resources across the whole server.
+   steps. **Conflicts** lists everything that clashes between resources across the whole server, and
+   **Fix N clashes…** fixes the ones GarageKit can.
 5. **Advanced** (top right) turns the accent violet and adds raw files, IDs, paths and the meta XML.
 
 GarageKit keeps a small cache in `%LOCALAPPDATA%\GarageKit\cache` so a folder opens faster the next

@@ -92,7 +92,14 @@ impl Workspace {
     /// [`Workspace::load`] reusing `cache` for every file that hasn't changed, and the cache to
     /// save for next time (only this scan's files, so deleted ones drop out).
     pub fn load_cached(root: &Path, cache: &ScanCache) -> (Workspace, ScanCache) {
-        let resources = resource::load_all_cached(root, Some(cache));
+        Self::load_cached_skipping(root, cache, &[])
+    }
+
+    /// [`Workspace::load_cached`] without the resources whose folder is in `skip`: copies the user
+    /// said aren't on their server. Their files are never touched, only left out.
+    pub fn load_cached_skipping(root: &Path, cache: &ScanCache, skip: &[PathBuf]) -> (Workspace, ScanCache) {
+        let mut resources = resource::load_all_cached(root, Some(cache));
+        resources.retain(|r| !skip.contains(&r.root));
         let (ws, mut lua) = Self::build(root, resources, Some(cache));
         let mut next = ScanCache::new(root);
         for (ri, res) in ws.resources.iter().enumerate() {
@@ -201,6 +208,13 @@ impl Workspace {
         list.iter().copied().find(|r| r.res_index() == res).or_else(|| list.first().copied())
     }
 
+    /// Like [`Self::pick`], but within the resource a meta the game loads wins over one it skips:
+    /// downloads often ship a spare copy ("handling DELETE OTHER….meta") next to the real one.
+    fn pick_meta(&self, list: Option<&Vec<MetaRef>>, res: usize) -> Option<MetaRef> {
+        let own = list?.iter().copied().filter(|r| r.res == res);
+        own.clone().find(|r| crate::checks::meta_problem(&self.resources[r.res], r.meta).is_none()).or_else(|| Self::pick(list, res))
+    }
+
     fn stream_file(&self, name: &str, res: usize) -> Option<FileRef> {
         Self::pick(self.stream_index.get(&name.to_ascii_lowercase()), res)
     }
@@ -212,14 +226,14 @@ impl Workspace {
                 for (i, e) in m.data.vehicles.iter().enumerate() {
                     let key = e.model_name.to_ascii_lowercase();
                     let entry = MetaRef { res: ri, meta: mi, idx: i };
-                    let handling = e.handling_id.as_ref().and_then(|h| Self::pick(self.handling_index.get(&h.to_ascii_lowercase()), ri));
-                    let variation = Self::pick(self.variation_index.get(&key), ri);
+                    let handling = e.handling_id.as_ref().and_then(|h| self.pick_meta(self.handling_index.get(&h.to_ascii_lowercase()), ri));
+                    let variation = self.pick_meta(self.variation_index.get(&key), ri);
                     let kits: Vec<KitLink> = variation
                         .map(|v| self.variation(v).kits.clone())
                         .unwrap_or_default()
                         .into_iter()
                         .map(|name| {
-                            let kit = Self::pick(self.kit_index.get(&name.to_ascii_lowercase()), ri);
+                            let kit = self.pick_meta(self.kit_index.get(&name.to_ascii_lowercase()), ri);
                             KitLink { name, kit }
                         })
                         .collect();
@@ -366,6 +380,25 @@ mod tests {
         let f = &v.files;
         assert!(f.yft.is_some() && f.yft_hi.is_some() && f.ytd.is_some() && f.ytd_hi.is_none());
         assert_eq!(ws.file(f.yft.unwrap()).name_lower, "foo.yft");
+    }
+
+    #[test]
+    fn a_loaded_meta_wins_over_a_spare_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let car = t.path().join("car");
+        fs::create_dir_all(&car).unwrap();
+        fs::write(car.join("fxmanifest.lua"), "files { 'vehicles.meta', 'handling.meta' }
+data_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'
+data_file 'HANDLING_FILE' 'handling.meta'").unwrap();
+        fs::write(car.join("vehicles.meta"), "<CVehicleModelInfo__InitDataList><InitDatas><Item><modelName>foo</modelName><handlingId>FOO</handlingId></Item></InitDatas></CVehicleModelInfo__InitDataList>").unwrap();
+        let handling = "<CHandlingDataMgr><HandlingData><Item type=\"CHandlingData\"><handlingName>FOO</handlingName></Item></HandlingData></CHandlingDataMgr>";
+        // Sorts before handling.meta, and no data_file line loads it.
+        fs::write(car.join("handling DELETE OTHER.meta"), handling).unwrap();
+        fs::write(car.join("handling.meta"), handling).unwrap();
+        let ws = Workspace::load(t.path());
+        let h = ws.vehicles[0].handling.unwrap();
+        assert_eq!(ws.resources[h.res].metas[h.meta].rel, "handling.meta");
+        assert!(crate::checks::vehicle_issues(&ws, &ws.vehicles[0]).iter().all(|i| i.fix.is_none()), "nothing to register");
     }
 
     #[test]

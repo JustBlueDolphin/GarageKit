@@ -2,6 +2,7 @@
 //! GarageKit: everything about the cars in a FiveM server folder, in one window.
 
 mod conflicts_page;
+mod fix_review;
 mod icons;
 mod livery_page;
 mod pack_page;
@@ -11,7 +12,7 @@ mod gui_tests;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use garagekit_core::formats::stats::{AssetStats, Detail, StatsStatus, TextureStats, YftStats};
-use garagekit_meta::checks::{Fix, Issue, Level, resource_issues, vehicle_issues};
+use garagekit_meta::checks::{Issue, Level, resource_issues, vehicle_issues};
 use garagekit_meta::cache::ScanCache;
 use garagekit_meta::conflicts::{self, Conflict, ConflictKind};
 use garagekit_meta::sounds::{SoundIndex, SoundInfo, SoundSource};
@@ -128,8 +129,10 @@ struct App {
     thumbs_car: Option<usize>,
     thumbs_tx: Sender<(PathBuf, Vec<(String, egui::ColorImage)>)>,
     thumbs_rx: Receiver<(PathBuf, Vec<(String, egui::ColorImage)>)>,
-    /// Liveries being optimized on a worker thread.
-    optimizing: Option<Receiver<garagekit_meta::fixes::OptimizeReport>>,
+    /// The open fix review, if any.
+    review: Option<fix_review::Review>,
+    /// Resource folders the user said are copies: left out of every scan (files untouched).
+    skipped: Vec<PathBuf>,
 }
 
 impl App {
@@ -160,12 +163,14 @@ impl App {
             thumbs_car: None,
             thumbs_tx,
             thumbs_rx,
-            optimizing: None,
+            review: None,
+            skipped: vec![],
         };
         theme::install(&cc.egui_ctx);
         if let Some(s) = cc.storage {
             app.dark = eframe::get_value(s, "dark").unwrap_or(true);
             app.advanced = eframe::get_value(s, "advanced").unwrap_or(false);
+            app.skipped = eframe::get_value::<Vec<String>>(s, "skipped").unwrap_or_default().into_iter().map(PathBuf::from).collect();
             app.recent = eframe::get_value::<Vec<String>>(s, "recent").unwrap_or_default().into_iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
             if let Some(f) = eframe::get_value::<String>(s, "folder").map(PathBuf::from).filter(|p| p.is_dir()) {
                 app.open(f, &cc.egui_ctx);
@@ -177,16 +182,21 @@ impl App {
     }
 
     fn open(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        // A review not yet applied points into the old scan; one that is applying finishes on it.
+        if self.review.as_ref().is_some_and(|r| !r.running()) {
+            self.review = None;
+        }
         let (tx, rx) = channel();
         let (f, ctx) = (folder.clone(), ctx.clone());
+        let skip = self.skipped.clone();
         std::thread::spawn(move || {
             let dir = cache_dir();
             let (ws, next) = match &dir {
                 Some(d) => {
-                    let (ws, next) = Workspace::load_cached(&f, &ScanCache::load(d, &f));
+                    let (ws, next) = Workspace::load_cached_skipping(&f, &ScanCache::load(d, &f), &skip);
                     (ws, Some(next))
                 }
-                None => (Workspace::load(&f), None),
+                None => (Workspace::load_cached_skipping(&f, &ScanCache::new(&f), &skip).0, None),
             };
             let data = Arc::new(Loaded::new(ws));
             let _ = tx.send(data.clone());
@@ -283,6 +293,7 @@ fn shrink_rgba(w: usize, h: usize, px: &[u8], max: usize) -> (usize, usize, Vec<
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "advanced", &self.advanced);
+        eframe::set_value(storage, "skipped", &self.skipped.iter().map(|r| r.to_string_lossy().to_string()).collect::<Vec<_>>());
         eframe::set_value(storage, "dark", &self.dark);
         eframe::set_value(storage, "recent", &self.recent.iter().map(|r| r.to_string_lossy().to_string()).collect::<Vec<_>>());
         if let Some(f) = &self.folder {
@@ -304,24 +315,6 @@ impl eframe::App for App {
                     self.load_failed = true;
                 }
                 Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.optimizing {
-            let done = match rx.try_recv() {
-                Ok(r) => Some(Ok(r)),
-                Err(TryRecvError::Disconnected) => Some(Err(())),
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(result) = done {
-                self.optimizing = None;
-                let msg = match result {
-                    Ok(r) => optimize_message(&r),
-                    Err(()) => "Optimizing stopped unexpectedly. Files that were already done have backups; the rest were not changed.".into(),
-                };
-                rfd::MessageDialog::new().set_title("Optimize liveries").set_description(msg).show();
-                if let Some(f) = self.folder.clone() {
-                    self.open(f, &ctx);
-                }
             }
         }
         while let Ok((p, imgs)) = self.thumbs_rx.try_recv() {
@@ -397,6 +390,22 @@ impl eframe::App for App {
 
         self.livery.poll(&data, &ctx);
         self.status_bar(ui, &data);
+        if let Some(review) = &mut self.review {
+            match review.show(&ctx) {
+                fix_review::Outcome::Open => {}
+                fix_review::Outcome::Cancelled => self.review = None,
+                fix_review::Outcome::Applied => {
+                    for p in self.review.take().map(|r| r.skips()).unwrap_or_default() {
+                        if !self.skipped.contains(&p) {
+                            self.skipped.push(p);
+                        }
+                    }
+                    if let Some(f) = self.folder.clone() {
+                        self.open(f, &ctx);
+                    }
+                }
+            }
+        }
         let home = self.page == Page::Home;
         if home {
             let side = egui::Frame::new().fill(p.header).inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 8 });
@@ -411,7 +420,21 @@ impl eframe::App for App {
             }
             Page::Packs => self.pack.show(ui, &data, self.advanced),
             Page::Conflicts => {
-                if let Some(car) = self.conflicts.show(ui, &data.ws, &data.conflicts, self.advanced) {
+                self.conflicts.skipped = self.skipped.iter().filter(|p| p.starts_with(&data.ws.root)).cloned().collect();
+                let car = self.conflicts.show(ui, &data.ws, &data.conflicts, self.advanced);
+                if std::mem::take(&mut self.conflicts.open_packs) {
+                    self.page = Page::Packs;
+                }
+                if let Some(p) = self.conflicts.unskip.take() {
+                    self.skipped.retain(|s| *s != p);
+                    if let Some(f) = self.folder.clone() {
+                        self.open(f, &ctx);
+                    }
+                }
+                if let Some(which) = self.conflicts.fix.take() {
+                    self.review = Some(fix_review::Review::for_conflicts(&data, &which));
+                }
+                if let Some(car) = car {
                     self.page = Page::Home;
                     self.selected = Some(car);
                     self.back = Some(Page::Conflicts);
@@ -537,7 +560,7 @@ impl App {
                 let jobs = [
                     (data.sounds.get().is_none(), "Checking engine sounds…"),
                     (self.livery.cars.is_none(), "Finding liveries…"),
-                    (self.optimizing.is_some(), "Optimizing liveries…"),
+                    (self.review.as_ref().is_some_and(|r| r.running()), "Fixing…"),
                     (self.pack.building.is_some(), "Writing pack…"),
                 ];
                 for (_, what) in jobs.iter().filter(|(on, _)| *on) {
@@ -811,12 +834,20 @@ impl App {
         });
         ui.add_space(12.0);
 
-        let mut optimize = false;
-        let mut sound_fix = None;
+        // `Some(None)`: review every fix; `Some(Some(kind))`: just one line's.
+        let mut review = None;
+        let fixable = fix_review::Review::count(data, i);
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icons::label(icons::HEALTH, "Health check")).font(theme::semibold(16.0)).color(p.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if fixable > 0 {
+                        let label = icons::label(icons::FIX, &format!("Fix {fixable} problem{}…", if fixable == 1 { "" } else { "s" }));
+                        if theme::accent_button(ui, &label).on_hover_text("See every change GarageKit would make, and pick which ones to do").clicked() {
+                            review = Some(None);
+                        }
+                        ui.add_space(8.0);
+                    }
                     ui.label(theme::muted(health_summary(errors, warnings, notes.len())));
                 });
             });
@@ -824,30 +855,18 @@ impl App {
                 ui.add_space(4.0);
                 ui.colored_label(p.good, icons::label(icons::OK, "No problems found. This car should spawn and work."));
             }
-            // The first fix on the page is the one filled button.
-            let mut primary = true;
+            let fix_label = icons::label(icons::FIX, "Fix…");
+            let offer = (fix_label.as_str(), "Shows what would change; nothing is written until you say yes");
             for is in &real {
-                let offer = is.fix == Some(Fix::OptimizeLiveries) && self.optimizing.is_none();
-                let fix = offer.then_some((icons::label(icons::SHRINK, "Optimize liveries"), "Shrinks the oversized livery .yft files so FiveM no longer warns about them (backups are made first)"));
-                if health_line(ui, is.level, &is.text, fix.as_ref().map(|(l, h)| (l.as_str(), *h)), primary && offer) {
-                    optimize = true;
-                }
-                primary &= !offer;
-                if is.fix == Some(Fix::OptimizeLiveries) && self.optimizing.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Optimizing liveries…");
-                    });
+                if health_line(ui, is.level, &is.text, is.fix.map(|_| offer), false) {
+                    review = is.fix.map(|f| Some(fix_review::Kind::of(f)));
                 }
             }
             // Sound notes (Info, e.g. "linked by name", is normal and stays hidden).
             for f in sound_issues {
-                let fix = f.suggested_sound.as_ref().map(|s| icons::label(icons::FIX, &format!("Use {s}")));
-                let offer = fix.is_some();
-                if health_line(ui, f.level, &f.text, fix.as_deref().map(|l| (l, "Changes audioNameHash in vehicles.meta (a backup is made first)")), primary && offer) {
-                    sound_fix = f.suggested_sound.clone();
+                if health_line(ui, f.level, &f.text, f.suggested_sound.as_ref().map(|_| offer), false) {
+                    review = Some(Some(fix_review::Kind::Sound));
                 }
-                primary &= !offer;
             }
             if !notes.is_empty() {
                 ui.add_space(4.0);
@@ -865,11 +884,8 @@ impl App {
                     });
             }
         });
-        if optimize {
-            self.start_optimize(data, i, ctx);
-        }
-        if let Some(s) = sound_fix {
-            self.fix_sound(data, i, &s, ctx);
+        if let (Some(only), Some(data)) = (review, &self.data) {
+            self.review = Some(fix_review::Review::for_car(data, i, only));
         }
         ui.add_space(14.0);
 
@@ -1017,55 +1033,6 @@ impl App {
                     row("line", format!("{} line {}", ws.resources[v.entry.res].metas[v.entry.meta].rel, e.line));
                 });
             });
-        }
-    }
-
-    /// Asks, then shrinks the car's oversized liveries on a worker thread; the result reloads the folder.
-    fn start_optimize(&mut self, data: &Loaded, i: usize, ctx: &egui::Context) {
-        let files = garagekit_meta::fixes::livery_files(&data.ws, i);
-        if files.is_empty() {
-            return;
-        }
-        let car = data.ws.nice_name(&data.ws.vehicles[i]);
-        let ok = rfd::MessageDialog::new()
-            .set_title("Optimize liveries")
-            .set_description(format!(
-                "Shrink {} oversized {} of {car} so FiveM no longer warns about them?\n\nThe livery textures are made smaller (usually 4096 → 2048 px) until each file needs 16 MiB or less. Every original is backed up to .garagekit-livery in its resource folder first.",
-                files.len(),
-                if files.len() == 1 { "livery" } else { "liveries" }
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if ok != rfd::MessageDialogResult::Yes {
-            return;
-        }
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(garagekit_meta::fixes::optimize_liveries(&files));
-            ctx.request_repaint();
-        });
-        self.optimizing = Some(rx);
-    }
-
-    /// Writes a suggested engine sound into the car's vehicles.meta after asking, then reloads.
-    fn fix_sound(&mut self, data: &Loaded, i: usize, sound: &str, ctx: &egui::Context) {
-        let car = data.ws.nice_name(&data.ws.vehicles[i]);
-        let ok = rfd::MessageDialog::new()
-            .set_title("Fix engine sound")
-            .set_description(format!("Set the engine sound of {car} to \"{sound}\"?\n\nGarageKit backs up vehicles.meta next to it first."))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if ok != rfd::MessageDialogResult::Yes {
-            return;
-        }
-        let msg = match garagekit_meta::fixes::set_audio_name(&data.ws, i, sound) {
-            Ok(r) => format!("Done. Changed {}{}", r.file.display(), r.backup.map(|b| format!("\nBackup: {}", b.display())).unwrap_or_default()),
-            Err(e) => format!("Couldn't change it: {e}"),
-        };
-        rfd::MessageDialog::new().set_title("Fix engine sound").set_description(msg).show();
-        if let Some(f) = self.folder.clone() {
-            self.open(f, ctx);
         }
     }
 
@@ -1615,32 +1582,6 @@ fn health_line(ui: &mut Ui, level: Level, text: &str, fix: Option<(&str, &str)>,
 
 fn show_in_explorer(p: &Path) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
-}
-
-/// Plain-English result of optimizing liveries.
-fn optimize_message(r: &garagekit_meta::fixes::OptimizeReport) -> String {
-    let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut msg = String::new();
-    if !r.optimized.is_empty() {
-        msg += &format!("Optimized {} {}:\n", r.optimized.len(), if r.optimized.len() == 1 { "livery" } else { "liveries" });
-        for (p, old, new) in r.optimized.iter().take(12) {
-            msg += &format!("  {}: {} MiB → {} MiB\n", name(p), old >> 20, new >> 20);
-        }
-        if r.optimized.len() > 12 {
-            msg += &format!("  and {} more\n", r.optimized.len() - 12);
-        }
-        if let Some(b) = r.backups.first().and_then(|b| b.ancestors().find(|a| a.file_name().is_some_and(|n| n == "backups"))) {
-            msg += &format!("\nOriginals are backed up in {}\n", b.display());
-        }
-        msg += "\nRestart the resource (or the server) to load them.";
-    }
-    if !r.skipped.is_empty() {
-        msg += &format!("\n\nLeft as they were ({}):\n", r.skipped.len());
-        for (p, why) in r.skipped.iter().take(8) {
-            msg += &format!("  {}: {why}\n", name(p));
-        }
-    }
-    msg
 }
 
 fn mb(bytes: u64) -> String {

@@ -31,6 +31,12 @@ pub struct Issue {
 pub enum Fix {
     /// `fixes::optimize_liveries` on the car's oversized liveries.
     OptimizeLiveries,
+    /// `fixes::manifest_edit` adds the missing `files { }` / `data_file` lines for the metas.
+    RegisterMetas,
+    /// `fixes::manifest_edit` writes a new `fxmanifest.lua` for a resource that has none.
+    CreateManifest,
+    /// `fixes::copy_skips`: stop counting a resource that is a copy of another (no file changes).
+    SkipCopy,
 }
 
 impl Issue {
@@ -189,7 +195,10 @@ pub fn meta_problem(res: &Resource, meta: usize) -> Option<String> {
 pub fn resource_issues(res: &Resource) -> Vec<Issue> {
     let mut out = Vec::new();
     match &res.manifest {
-        None => out.push(issue(Level::Warning, format!("{} has no fxmanifest.lua, so FiveM won't start it. It looks like a loose download.", res.name))),
+        None => {
+            let i = issue(Level::Warning, format!("{} has no fxmanifest.lua, so FiveM won't start it. It looks like a loose download.", res.name));
+            out.push(if res.is_escrowed() { i } else { i.with_fix(Fix::CreateManifest) });
+        }
         Some(man) if man.unreadable.is_some() => out.push(issue(
             Level::Error,
             format!("{}/{} exists but can't be opened ({}), so FiveM can't start the resource.", res.name, man.file_name, man.unreadable.as_deref().unwrap_or("")),
@@ -299,13 +308,16 @@ pub fn vehicle_issues(ws: &Workspace, v: &Vehicle) -> Vec<Issue> {
     metas.dedup();
     for (ri, mi) in metas {
         if let Some(p) = meta_problem(&ws.resources[ri], mi) {
-            out.push(issue(Level::Error, p));
+            let i = issue(Level::Error, p);
+            out.push(if ws.resources[ri].is_escrowed() { i } else { i.with_fix(Fix::RegisterMetas) });
         }
     }
 
     let dupes: Vec<String> = ws.vehicles.iter().filter(|o| o.key == v.key && o.entry != v.entry).map(|o| where_is(&ws.resources[o.res])).collect();
     if !dupes.is_empty() {
-        out.push(issue(Level::Warning, format!("This spawn name is also defined in: {}. Only one definition is used.", dupes.join(", "))));
+        let i = issue(Level::Warning, format!("This spawn name is also defined in: {}. Only one definition is used.", dupes.join(", ")));
+        let pairs = ws.vehicles.iter().filter(|o| o.key == v.key && o.res != v.res).map(|o| (v.res, o.res));
+        out.push(if crate::fixes::copy_skips(ws, pairs).is_empty() { i } else { i.with_fix(Fix::SkipCopy) });
     }
     // A same-size copy is almost certainly the same file; different sizes are a real conflict.
     let own_files = [v.files.yft, v.files.yft_hi, v.files.ytd, v.files.ytd_hi];

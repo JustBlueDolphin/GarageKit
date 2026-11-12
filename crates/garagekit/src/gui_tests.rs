@@ -1465,6 +1465,43 @@ fn real_folder_smoke() {
         eprintln!("{label}: {}", car_count_line(&h));
     }
     snapshot(&mut h, "real_overview");
+    // Every car's fix review builds (it only reads files), quickly.
+    wait(&mut h, "the sound check", |a| a.data.as_ref().is_some_and(|d| d.sounds.get().is_some()));
+    let data = h.state().data.clone().unwrap();
+    let t = Instant::now();
+    let (mut cars, mut rows) = (0, 0);
+    for i in 0..n {
+        let r = fix_review::Review::for_car(&data, i, None);
+        assert!(r.rows.len() >= fix_review::Review::count(&data, i).min(1), "car {i} offers fixes but none are listed");
+        cars += usize::from(!r.rows.is_empty());
+        rows += r.rows.len();
+    }
+    eprintln!("fix reviews: {cars} cars with {rows} fixes, built in {:.1?}", t.elapsed());
+    let most = (0..n).max_by_key(|&i| fix_review::Review::for_car(&data, i, None).rows.len()).unwrap();
+    h.state_mut().selected = Some(most);
+    h.state_mut().review = Some(fix_review::Review::for_car(&data, most, None));
+    settle(&mut h);
+    snapshot(&mut h, "real_fix_review");
+    h.state_mut().review = None;
+    // The Conflicts page's ID fixes, planned only (reads files, writes nothing).
+    let fixable: Vec<_> = data.conflicts.iter().filter(|c| garagekit_meta::fixes::id_fix_kind(c).is_some()).collect();
+    let plan = garagekit_meta::fixes::plan_id_changes(&data.ws, &fixable);
+    let blocked: Vec<_> = plan.iter().filter_map(|p| p.as_ref().err()).collect();
+    eprintln!("ID clashes: {} fixable, {} changes planned, {} can't be changed", fixable.len(), plan.len() - blocked.len(), blocked.len());
+    let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (_, w) in &blocked {
+        *why.entry(w.split(" in ").next().unwrap_or(w)).or_default() += 1;
+    }
+    eprintln!("  why not: {why:?}");
+    let pairs = data.conflicts.iter().filter(|c| c.level != Level::Info).flat_map(garagekit_meta::fixes::clash_pairs);
+    let copies = garagekit_meta::fixes::copy_skips(&data.ws, pairs);
+    for c in &copies {
+        eprintln!("  copy{}: {} ({} stream files) of {}", if c.same_name { " (same name)" } else { "" }, garagekit_meta::fixes::where_in(&data.ws, c.res), c.files, garagekit_meta::fixes::where_in(&data.ws, c.of));
+    }
+    h.state_mut().review = Some(fix_review::Review::for_conflicts(&data, &(0..data.conflicts.len()).filter(|&i| garagekit_meta::fixes::id_fix_kind(&data.conflicts[i]).is_some()).collect::<Vec<_>>()));
+    settle(&mut h);
+    snapshot(&mut h, "real_conflict_review");
+    h.state_mut().review = None;
     for i in 0..n {
         h.state_mut().selected = Some(i);
         h.state_mut().tab = Tab::Summary;
@@ -1497,10 +1534,98 @@ fn real_folder_smoke() {
     eprintln!("total {:.1?}", t.elapsed());
 }
 
+/// Every fix GarageKit offers, applied car by car through the review with its default ticks,
+/// the way a user would: Apply, Close (reload), next car. CHANGES FILES: point it at a copy.
+#[test]
+#[ignore = "needs GARAGEKIT_TEST_FIX_COPY, a throwaway COPY of a server folder (it writes files)"]
+fn fix_everything_on_a_copy() {
+    let _s = serial();
+    let root = std::env::var_os("GARAGEKIT_TEST_FIX_COPY").map(PathBuf::from).expect("set GARAGEKIT_TEST_FIX_COPY");
+    assert!(root.is_dir());
+    let canon = |p: &Path| fs::canonicalize(p).ok();
+    assert!(canon(&root) != canon(&real_addons()), "never the real folder");
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &root);
+    let ready = |h: &mut H| wait(h, "the reload and sound check", |a| a.loading.is_none() && a.data.as_ref().is_some_and(|d| d.sounds.get().is_some()));
+    // Close reads the folder again: wait for the new scan, not the one already on screen.
+    let close = |h: &mut H| {
+        let old = Arc::as_ptr(h.state().data.as_ref().unwrap());
+        click(h, "Close");
+        wait(h, "the review to close", |a| a.review.is_none());
+        wait(h, "the reload", |a| a.loading.is_none() && a.data.as_ref().is_some_and(|d| !std::ptr::eq(Arc::as_ptr(d), old)));
+        wait(h, "the sound check", |a| a.data.as_ref().is_some_and(|d| d.sounds.get().is_some()));
+    };
+    ready(&mut h);
+    let tally = |d: &Loaded| {
+        let n = d.ws.vehicles.len();
+        let worst_is = |l| (0..n).filter(|&i| worst(&d.issues[i]) == Some(l)).count();
+        (worst_is(Level::Error), worst_is(Level::Warning), (0..n).filter(|&i| fix_review::Review::count(d, i) > 0).count())
+    };
+    let before = tally(&h.state().data.clone().unwrap());
+    let t = Instant::now();
+    let (mut tried, mut ok, mut failed) = (std::collections::HashSet::new(), 0, vec![]);
+    loop {
+        let data = h.state().data.clone().unwrap();
+        let key = |i: usize| (data.ws.resources[data.ws.vehicles[i].res].root.clone(), data.ws.vehicles[i].model.clone());
+        let Some(i) = (0..data.ws.vehicles.len()).find(|&i| fix_review::Review::count(&data, i) > 0 && !tried.contains(&key(i))) else { break };
+        tried.insert(key(i));
+        let review = fix_review::Review::for_car(&data, i, None);
+        let ticked = review.rows.iter().filter(|r| r.on).count();
+        eprintln!("{} ({}): {ticked} of {} fixes ticked", data.ws.nice_name(&data.ws.vehicles[i]), data.ws.resources[data.ws.vehicles[i].res].name, review.rows.len());
+        if ticked == 0 {
+            continue;
+        }
+        h.state_mut().selected = Some(i);
+        h.state_mut().review = Some(review);
+        settle(&mut h);
+        let apply = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Apply ")).expect("the Apply button");
+        click(&mut h, &apply);
+        wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| r.results().is_some()));
+        for (good, line) in h.state().review.as_ref().unwrap().results().unwrap() {
+            eprintln!("    {} {line}", if *good { "ok  " } else { "FAIL" });
+            if *good {
+                ok += 1;
+            } else {
+                failed.push(line.clone());
+            }
+        }
+        close(&mut h);
+    }
+    // Then every ID clash on the Conflicts page, all ticked.
+    let id_clashes = |h: &H| h.state().data.as_ref().unwrap().conflicts.iter().filter(|c| garagekit_meta::fixes::id_fix_kind(c).is_some()).count();
+    let clashes_before = id_clashes(&h);
+    click(&mut h, "Conflicts");
+    let b = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Fix ") && l.contains(" clash")).expect("the Fix clashes button");
+    click(&mut h, &b);
+    let apply = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Apply ")).expect("the Apply button");
+    if apply == "Apply 0 fixes" {
+        eprintln!("no ID clash left that GarageKit can change");
+        click(&mut h, "Cancel");
+    } else {
+    click(&mut h, &apply);
+    wait(&mut h, "the ID fixes", |a| a.review.as_ref().is_some_and(|r| r.results().is_some()));
+    for (good, line) in h.state().review.as_ref().unwrap().results().unwrap() {
+        if !*good || line.contains("files changed") {
+            eprintln!("    {} {line}", if *good { "ok  " } else { "FAIL" });
+        }
+        if !*good {
+            failed.push(line.clone());
+        }
+    }
+    close(&mut h);
+    }
+    eprintln!("ID clashes {clashes_before} -> {}", id_clashes(&h));
+    let after = tally(&h.state().data.clone().unwrap());
+    eprintln!("
+{} cars, {ok} changes made, {} failed, in {:.0?}", tried.len(), failed.len(), t.elapsed());
+    eprintln!("cars with errors {} -> {}, with warnings {} -> {}, with fixes offered {} -> {}", before.0, after.0, before.1, after.1, before.2, after.2);
+    assert!(after.0 <= before.0, "no fix may add errors");
+}
+
 /// Non-ASCII characters inside string literals of the GUI sources (skips comments).
 fn ui_symbols() -> std::collections::BTreeSet<char> {
     let mut out = std::collections::BTreeSet::new();
-    for src in [include_str!("main.rs"), include_str!("pack_page.rs"), include_str!("livery_page.rs"), include_str!("theme.rs")] {
+    for src in [include_str!("main.rs"), include_str!("pack_page.rs"), include_str!("livery_page.rs"), include_str!("theme.rs"), include_str!("fix_review.rs")] {
         let (mut in_str, mut chars) = (false, src.chars().peekable());
         while let Some(c) = chars.next() {
             match (in_str, c) {
@@ -1685,4 +1810,183 @@ fn page_frame_times() {
 fn check_pack(h: &mut H) {
     click(h, "Check pack");
     wait(h, "the pack check", |a| a.pack.checking.is_none());
+}
+
+#[test]
+fn fix_review_changes_only_what_was_ticked() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    // vehicles.meta is loaded; handling.meta and carvariations.meta are skipped by the game.
+    let r = root.join("fixme");
+    let manifest = "fx_version 'cerulean'\r\ngame 'gta5'\r\nfiles { 'vehicles.meta' }\r\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\r\n";
+    write(&r.join("fxmanifest.lua"), manifest);
+    write(&r.join("vehicles.meta"), vehicles_meta("fixme", "FIXME", "fixmeg", "OBEY"));
+    write(&r.join("handling.meta"), handling_meta("FIXME"));
+    write(&r.join("carvariations.meta"), variations_meta("fixme", "0_default_modkit"));
+    // A loose download without a manifest.
+    let loose = root.join("loose");
+    write(&loose.join("vehicles.meta"), vehicles_meta("loose", "LOOSE", "looseg", "OBEY"));
+    write(&loose.join("handling.meta"), handling_meta("LOOSE"));
+    write(&loose.join("stream/loose.yft"), b"RSC7 not a real model");
+
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &root);
+    let fix_all = |h: &H| labels(h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Fix ") && l.ends_with('…')).expect("the Fix problems button");
+    h.state_mut().selected = Some(find_car(&h, "fixme"));
+    settle(&mut h);
+    snapshot(&mut h, "fix-button");
+    let b = fix_all(&h);
+    click(&mut h, &b);
+    assert_has(&h, "Make the game read handling.meta");
+    assert_has(&h, "Make the game read carvariations.meta");
+    assert_has(&h, "data_file 'HANDLING_FILE' 'handling.meta'");
+    assert_has(&h, "Apply 2 fixes");
+    snapshot(&mut h, "fix-review");
+
+    // Cancel writes nothing.
+    click(&mut h, "Cancel");
+    assert!(h.state().review.is_none());
+    assert_eq!(fs::read_to_string(r.join("fxmanifest.lua")).unwrap(), manifest);
+
+    // Say no to one of them.
+    let b = fix_all(&h);
+    click(&mut h, &b);
+    click(&mut h, "Make the game read carvariations.meta");
+    click(&mut h, "Apply 1 fix");
+    wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| !r.running()));
+    assert_has(&h, "the game now reads 1 more meta file");
+    snapshot(&mut h, "fix-review-done");
+    let now = fs::read_to_string(r.join("fxmanifest.lua")).unwrap();
+    assert!(now.starts_with(manifest) && now.contains("data_file 'HANDLING_FILE' 'handling.meta'\r\n"), "{now}");
+    assert!(!now.contains("carvariations"), "unticked, so left out: {now}");
+    let backups: Vec<_> = fs::read_dir(&r).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".bak")).collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), manifest);
+
+    // Close reads the folder again: only the unticked fix is left.
+    click(&mut h, "Close");
+    wait(&mut h, "the reload", |a| a.loading.is_none() && a.data.is_some() && a.review.is_none());
+    h.state_mut().selected = Some(find_car(&h, "fixme"));
+    settle(&mut h);
+    let b = fix_all(&h);
+    click(&mut h, &b);
+    assert!(!has(&h, "Make the game read handling.meta"));
+    assert_has(&h, "Make the game read carvariations.meta");
+    click(&mut h, "Cancel");
+
+    // Opening a folder again drops a review that wasn't applied: its indices point into the old scan.
+    let b = fix_all(&h);
+    click(&mut h, &b);
+    open(&mut h, &root);
+    assert!(h.state().review.is_none());
+    wait(&mut h, "the reload", |a| a.loading.is_none());
+
+    // The loose download gets a new manifest.
+    h.state_mut().selected = Some(find_car(&h, "loose"));
+    settle(&mut h);
+    let b = fix_all(&h);
+    click(&mut h, &b);
+    assert_has(&h, "Create fxmanifest.lua for loose");
+    click(&mut h, "Apply 1 fix");
+    wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| !r.running()));
+    assert_has(&h, "Created loose/fxmanifest.lua");
+    let made = fs::read_to_string(loose.join("fxmanifest.lua")).unwrap();
+    assert!(made.contains("data_file 'HANDLING_FILE' 'handling.meta'") && made.contains("data_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'"), "{made}");
+}
+
+#[test]
+fn copies_are_left_out_and_shared_names_renamed() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    for (path, model, mass) in [("cars", "dupe", "1400.0"), ("ref/old/cars", "dupe", "1400.0"), ("other", "othercar", "900.0")] {
+        let r = root.join(path);
+        write(&r.join("fxmanifest.lua"), "files { 'vehicles.meta', 'handling.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\ndata_file 'HANDLING_FILE' 'handling.meta'\n");
+        write(&r.join("vehicles.meta"), format!("<CVehicleModelInfo__InitDataList>\n  <InitDatas>\n    <Item>\n      <modelName>{model}</modelName>\n      <handlingId>SHARED</handlingId>\n    </Item>\n  </InitDatas>\n</CVehicleModelInfo__InitDataList>\n"));
+        write(&r.join("handling.meta"), format!("<CHandlingDataMgr>\n  <HandlingData>\n    <Item type=\"CHandlingData\">\n      <handlingName>SHARED</handlingName>\n      <fMass value=\"{mass}\" />\n    </Item>\n  </HandlingData>\n</CHandlingDataMgr>\n"));
+    }
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &root);
+    let copy = root.join("ref/old/cars");
+
+    // The car page offers to stop counting the deeper copy; nothing on disk changes.
+    h.state_mut().selected = Some(find_car(&h, "dupe"));
+    settle(&mut h);
+    let b = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Fix ") && l.ends_with('…')).expect("the Fix problems button");
+    click(&mut h, &b);
+    assert_has(&h, "Stop counting the copy of cars in ref/old/cars");
+    // Different files (none here): the user says which copy the server starts, so it starts unticked.
+    assert_has(&h, "Apply 0 fixes");
+    click(&mut h, "Stop counting the copy of cars in ref/old/cars");
+    snapshot(&mut h, "copy-skip-review");
+    let files = |p: &Path| fs::read_dir(p).unwrap().count();
+    let before = files(&copy);
+    click(&mut h, "Apply 1 fix");
+    wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| r.results().is_some()));
+    assert_has(&h, "GarageKit no longer counts ref/old/cars. Count it again from the Conflicts page.");
+    click(&mut h, "Close");
+    wait(&mut h, "the reload", |a| a.loading.is_none() && a.review.is_none());
+    assert_eq!(files(&copy), before, "skipping a copy changes no file");
+    assert_eq!(h.state().skipped, [copy.clone()]);
+    assert!(ws(&h).resources.iter().all(|r| r.root != copy), "the copy isn't scanned");
+
+    // The handling name the two real resources still share gets a new one, with the car that uses it.
+    click(&mut h, "Conflicts");
+    click(&mut h, "Fix 1 clash…");
+    assert_has(&h, "Rename the handling SHARED in other to SHARED_2");
+    click(&mut h, "Apply 1 fix");
+    wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| r.results().is_some()));
+    assert_has(&h, "The handling SHARED in other now has the name SHARED_2 (was SHARED).");
+    click(&mut h, "Close");
+    wait(&mut h, "the reload", |a| a.loading.is_none() && a.review.is_none());
+    assert!(fs::read_to_string(root.join("other/vehicles.meta")).unwrap().contains("<handlingId>SHARED_2</handlingId>"));
+    assert!(fs::read_to_string(root.join("other/handling.meta")).unwrap().contains("<handlingName>SHARED_2</handlingName>"));
+    assert!(fs::read_to_string(root.join("cars/handling.meta")).unwrap().contains("<handlingName>SHARED</handlingName>"));
+
+    // Count again puts the copy back in the scan.
+    click(&mut h, "Not counted: 1 copy");
+    snapshot(&mut h, "copy-skip-list");
+    click(&mut h, "Count again");
+    wait(&mut h, "the reload", |a| a.loading.is_none() && a.data.is_some());
+    assert!(h.state().skipped.is_empty());
+    assert!(ws(&h).resources.iter().any(|r| r.root == copy), "the copy is scanned again");
+}
+
+#[test]
+fn conflicts_page_fixes_id_clashes_the_user_ticks() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    for (res, kit, siren) in [("a_first", "a_kit", "a_lights"), ("b_second", "b_kit", "b_lights")] {
+        let r = root.join(res);
+        write(&r.join("fxmanifest.lua"), "files { 'carcols.meta', 'carvariations.meta' }\ndata_file 'CARCOLS_FILE' 'carcols.meta'\ndata_file 'VEHICLE_VARIATION_FILE' 'carvariations.meta'\n");
+        write(&r.join("carcols.meta"), format!("<CVehicleModelInfoVarGlobal>\n  <Kits>\n    <Item>\n      <kitName>{kit}</kitName>\n      <id value=\"801\" />\n    </Item>\n  </Kits>\n  <Sirens>\n    <Item>\n      <id value=\"40\"/>\n      <name>{siren}</name>\n    </Item>\n  </Sirens>\n</CVehicleModelInfoVarGlobal>\n"));
+        write(&r.join("carvariations.meta"), format!("<CVehicleModelInfoVariation><variationData><Item><modelName>{res}</modelName><sirenSettings value=\"40\" /></Item></variationData></CVehicleModelInfoVariation>"));
+    }
+    let carcols = root.join("b_second/carcols.meta");
+    let before = fs::read_to_string(&carcols).unwrap();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &root);
+    click(&mut h, "Conflicts");
+    snapshot(&mut h, "conflicts-fix-button");
+    click(&mut h, "Fix 2 clashes…");
+    assert_has(&h, "Give the mod kit b_kit in b_second the ID 50000");
+    assert_has(&h, "Give the siren setting b_lights in b_second the ID 254");
+    assert_has(&h, "<sirenSettings value=\"254\" />");
+    snapshot(&mut h, "conflicts-fix-review");
+
+    // No to the siren: only the kit changes.
+    click(&mut h, "Give the siren setting b_lights in b_second the ID 254");
+    click(&mut h, "Apply 1 fix");
+    wait(&mut h, "the fixes", |a| a.review.as_ref().is_some_and(|r| r.results().is_some()));
+    assert_has(&h, "The mod kit b_kit in b_second now has the ID 50000 (was 801).");
+    let after = fs::read_to_string(&carcols).unwrap();
+    assert_eq!(after, before.replace("<id value=\"801\" />", "<id value=\"50000\" />"));
+    assert!(fs::read_dir(root.join("b_second")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("carcols.meta.") && e.file_name().to_string_lossy().ends_with(".bak")));
+    assert!(fs::read_to_string(root.join("a_first/carcols.meta")).unwrap().contains("<id value=\"801\" />"), "the first one keeps its ID");
+
+    click(&mut h, "Close");
+    wait(&mut h, "the reload", |a| a.loading.is_none() && a.review.is_none());
+    assert_has(&h, "Fix 1 clash…");
 }
