@@ -3,6 +3,7 @@ pub mod imaging;
 mod lua;
 pub mod naming;
 pub mod patching;
+mod scope;
 mod transaction;
 use garagekit_core::formats::{self, Resource, TextureInfo};
 use garagekit_meta::cache::{Cached, FileCache, Stamp};
@@ -211,6 +212,9 @@ pub struct ItemStatus {
 }
 #[derive(Debug, Default)]
 pub struct Check {
+    /// The exact input files affected by this job, including any new models.
+    pub affected: Vec<PathBuf>,
+    pub resources: Vec<String>,
     pub items: Vec<ItemStatus>,
     pub issues: Vec<String>,
 }
@@ -307,9 +311,10 @@ fn resolve(job: &Job) -> Result<Vec<Resolved>> {
             "The template is locked by FiveM Asset Escrow. Choose an unlocked livery.".into(),
         ));
     }
+    scope::kit_bytes(job)?;
     let mut naming = naming::Naming::for_car(ws, car, job.template_livery);
     let mut taken = taken_models(ws);
-    let mut labels = HashSet::new();
+    let mut labels = scope::used_labels(ws);
     let mut used = HashSet::new();
     let mut result = Vec::new();
     for item in &job.items {
@@ -332,6 +337,12 @@ fn resolve(job: &Job) -> Result<Vec<Resolved>> {
         let file = source
             .file
             .ok_or_else(|| Error("The template livery file is missing.".into()))?;
+        if old.is_some() {
+            garagekit_meta::fixes::livery_target(ws, car.car_index, file)?;
+        }
+        if ws.stream_index.get(&ws.file(file).name_lower).is_none_or(|copies| copies.len() != 1) {
+            return Err(Error(format!("{} has an ambiguous stream source. Resolve duplicate model files first.", source.model_name)));
+        }
         // Read current file rather than trusting preview metadata.
         let ts = textures(&ws.file_path(file))?;
         let texture = ts
@@ -398,20 +409,17 @@ fn resolve(job: &Job) -> Result<Vec<Resolved>> {
             .label
             .clone()
             .unwrap_or_else(|| naming.take_label(&ws.labels, &labels, &shop));
-        if label.is_empty() {
+        if label.trim().is_empty() {
             return Err(Error(
                 "Enter a mod shop label or leave it on automatic.".into(),
             ));
         }
         if !labels.insert(label.to_ascii_lowercase()) {
             return Err(Error(
-                "Two items use the same mod shop label. Choose separate labels.".into(),
+                "This mod shop label is already in use. Choose a fresh label or use automatic naming.".into(),
             ));
         }
-        if !label.chars().any(char::is_whitespace)
-            && old.is_none()
-            && ws.labels.get(&label).is_some()
-        {
+        if ws.labels.get(&label).is_some() {
             return Err(Error(format!(
                 "The label {label} is already used. Choose another label."
             )));
@@ -435,7 +443,23 @@ pub fn check(job: &Job) -> Check {
     }
     match resolve(job) {
         Ok(r) => {
+            let ws = job.workspace;
+            let ids = scope::resources(job, &r);
+            if let Err(e) = scope::validate_roots(job, &ids) {
+                c.issues.push(e.to_string());
+            }
+            c.resources = ids.iter().map(|id| ws.resources[*id].name.clone()).collect();
+            let kit = &ws.resources[job.car.kit.res];
+            c.affected.push(kit.root.join(&kit.metas[job.car.kit.meta].rel));
+            if r.iter().any(|r| r.label != r.shop) && let Some(path) = scope::names_script(job) {
+                c.affected.push(path);
+            }
+            if let Output::NewFolder(p) = &job.output
+                && let Err(e) = scope::validate_output(p, ids.iter().map(|i| &ws.resources[*i])) {
+                c.issues.push(e.to_string());
+            }
             for (i, r) in job.items.iter().zip(r) {
+                c.affected.push(scope::target(ws, &r));
                 let mut issues = Vec::new();
                 if let Err(e) = imaging::load(&i.image_path) {
                     issues.push(e.to_string());
@@ -473,16 +497,7 @@ pub fn check(job: &Job) -> Check {
             }
         }
     }
-    if let Output::NewFolder(p) = &job.output {
-        if p.exists() {
-            c.issues
-                .push("Choose a new output folder that does not already exist.".into());
-        }
-    }
     c
-}
-fn read_text(p: &Path) -> Result<String> {
-    fs::read_to_string(p).map_err(Into::into)
 }
 fn artwork_dds(
     img: &image::RgbaImage,
@@ -502,43 +517,8 @@ fn artwork_dds(
     }
     Ok(bytes)
 }
-/// Builds every byte in memory, then backs up every changed file before writing any changes.
+/// Build changed files, then publish an export or commit one backed-up write batch.
 pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
-    // Snapshot possible replacements before validation reads any of them.
-    let mut expected = BTreeMap::new();
-    let ws = job.workspace;
-    if let Some(resource) = ws.resources.get(job.car.kit.res) {
-        if let Some(meta) = resource.metas.get(job.car.kit.meta) {
-            let path = resource.root.join(&meta.rel);
-            expected.insert(path.clone(), fs::read(path)?);
-        }
-    }
-    for item in &job.items {
-        if let SaveAs::Replace { existing_livery } = item.save_as {
-            if let Some(file) = job.car.liveries.get(existing_livery).and_then(|l| l.file) {
-                if ws
-                    .resources
-                    .get(file.res)
-                    .is_some_and(|r| file.file < r.files.len())
-                {
-                    let path = ws.file_path(file);
-                    expected.insert(path.clone(), fs::read(path)?);
-                }
-            }
-        }
-    }
-    if let Some(resource) = ws
-        .vehicles
-        .get(job.car.car_index)
-        .and_then(|v| ws.resources.get(v.res))
-    {
-        for file in &resource.files {
-            if file.kind == garagekit_meta::resource::FileKind::Lua && !file.escrowed {
-                let path = resource.root.join(&file.rel);
-                expected.insert(path.clone(), fs::read(path)?);
-            }
-        }
-    }
     let validation = check(job);
     if !validation.is_ok() {
         return Err(Error(
@@ -556,29 +536,22 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
     let car = &job.car;
     let kit = ws.kit(car.kit);
     let meta = &ws.resources[car.kit.res].metas[car.kit.meta];
-    let kit_path = ws.resources[car.kit.res].root.join(&meta.rel);
-    let current = fs::read(&kit_path)?;
-    let loaded = garagekit_meta::metas::read(&meta.rel, &current);
-    if loaded.text != meta.text {
-        return Err(Error(
-            "The car's metadata changed since the scan. Scan again before making liveries.".into(),
-        ));
-    }
-    let mut overwrite = HashSet::from([kit_path.clone()]);
+    let ids = scope::resources(job, &resolved);
+    let verify = || -> Result<()> {
+        for &id in &ids { ws.resources[id].verify_current()?; }
+        Ok(())
+    };
+    verify()?;
+    let (kit_path, kit_before) = scope::kit_bytes(job)?;
+    let with_bom = kit_before.starts_with(b"\xef\xbb\xbf");
+    let mut expected = BTreeMap::from([(kit_path.clone(), kit_before)]);
     let mut changes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     let mut notes = Vec::new();
-    let mut resource_ids = HashSet::from([ws.vehicles[car.car_index].res, car.kit.res]);
-    let run = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let into = matches!(job.output, Output::IntoResource);
+    let mut batch = garagekit_meta::storage::WriteBatch::new(&ws.resources[ws.vehicles[car.car_index].res].root.join(".garagekit-livery"));
     let root = match &job.output {
         Output::NewFolder(p) => p.clone(),
-        Output::IntoResource => ws.resources[ws.vehicles[car.car_index].res]
-            .root
-            .join(".garagekit-livery")
-            .join(run.to_string()),
+        Output::IntoResource => batch.directory.clone(),
     };
     let mut entries = Vec::new();
     let mut label_entries = Vec::new();
@@ -588,7 +561,6 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
             i as f32 / (resolved.len() + 2) as f32,
             &format!("Making {}", r.name),
         );
-        resource_ids.insert(r.file.res);
         let t = &r.texture;
         let (width, height, mips) = write_size(t)?;
         if (width, height, mips) != (t.width as u32, t.height as u32, t.mips) {
@@ -625,11 +597,7 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
                 b
             }
         };
-        let target = if r.old.is_some() {
-            source
-        } else {
-            source.with_file_name(format!("{}.yft", r.name))
-        };
+        let target = scope::target(ws, r);
         if r.old.is_none() && target.exists() {
             return Err(Error(format!(
                 "{} already exists. Nothing was written.",
@@ -637,7 +605,7 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
             )));
         }
         if r.old.is_some() {
-            overwrite.insert(target.clone());
+            expected.insert(target.clone(), bytes);
         }
         changes.insert(target, output);
         if job.save_dds {
@@ -662,74 +630,35 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
         }
     }
     let template = &car.liveries[job.template_livery].model_name;
-    changes.insert(
-        kit_path,
-        patching::patch_kit(&loaded.text, kit.span.clone(), template, &entries)?.into_bytes(),
-    );
-    // Prefer the names script that already registers the template label, then vehicle_names.lua.
     if !label_entries.is_empty() {
-        let res = &ws.resources[ws.vehicles[car.car_index].res];
-        let template_label = car.liveries[job.template_livery]
-            .label
-            .as_deref()
-            .unwrap_or("");
-        let script = res
-            .files
-            .iter()
-            .filter(|f| f.kind == garagekit_meta::resource::FileKind::Lua && !f.escrowed)
-            .find(|f| {
-                read_text(&res.root.join(&f.rel)).is_ok_and(|s| {
-                    garagekit_meta::labels::scan_lua(&s)
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case(template_label))
-                })
-            })
-            .or_else(|| {
-                res.files
-                    .iter()
-                    .find(|f| f.name_lower == "vehicle_names.lua" && !f.escrowed)
-            });
-        if let Some(f) = script {
-            let p = res.root.join(&f.rel);
-            match patching::patch_lua(&read_text(&p)?, &label_entries) {
+        let mut applied = false;
+        if let Some(p) = scope::names_script(job) {
+            let before = fs::read_to_string(&p)?;
+            match patching::patch_lua(&before, &label_entries) {
                 Ok(patched) => {
-                    overwrite.insert(p.clone());
+                    expected.insert(p.clone(), before.into_bytes());
                     changes.insert(p, patched.into_bytes());
+                    applied = true;
                 }
-                Err(e) => {
-                    for entry in &mut entries {
-                        if let Some((_, shop)) =
-                            label_entries.iter().find(|(key, _)| *key == entry.2)
-                        {
-                            entry.2 = shop.clone();
-                        }
-                    }
-                    changes.insert(
-                        ws.resources[car.kit.res].root.join(&meta.rel),
-                        patching::patch_kit(&loaded.text, kit.span.clone(), template, &entries)?
-                            .into_bytes(),
-                    );
-                    notes.push(format!("Used plain mod shop labels because the names script could not be safely patched: {e}"));
+                Err(e) => notes.push(format!("The client names script could not be patched safely ({e}).")),
+            }
+        }
+        if !applied {
+            for entry in &mut entries {
+                if let Some((_, shop)) = label_entries.iter().find(|(key, _)| *key == entry.2) {
+                    entry.2 = shop.clone();
                 }
             }
-        } else {
-            // Plain labels need no new script or manifest registration.
-            for e in &mut entries {
-                if let Some((_, shop)) = label_entries.iter().find(|(key, _)| *key == e.2) {
-                    e.2 = shop.clone();
-                }
-            }
-            changes.insert(
-                ws.resources[car.kit.res].root.join(&meta.rel),
-                patching::patch_kit(&loaded.text, kit.span.clone(), template, &entries)?
-                    .into_bytes(),
-            );
-            notes
-                .push("No readable names script was available; used plain mod shop labels.".into());
+            notes.push("Used plain mod shop labels. No client script was changed.".into());
         }
     }
-    let mut ids: Vec<_> = resource_ids.into_iter().collect();
-    ids.sort_unstable();
+    let xml = patching::patch_kit(&meta.text, kit.span.clone(), template, &entries)?;
+    let readback = garagekit_meta::metas::read(&meta.rel, xml.as_bytes());
+    if readback.error.is_some() || !readback.repairs.is_empty() || readback.data.kits.len() != meta.data.kits.len()
+        || entries.iter().any(|(_, name, label)| !readback.data.kits[car.kit.idx].mods.iter().any(|m| m.model_name == *name && m.label.as_ref() == Some(label))) {
+        return Err(Error("Could not verify the updated mod kit. No files were written.".into()));
+    }
+    changes.insert(kit_path, if with_bom { [b"\xef\xbb\xbf".as_slice(), xml.as_bytes()].concat() } else { xml.into_bytes() });
     let multiple = ids.len() > 1;
     let relative = |p: &Path| -> Result<PathBuf> {
         for id in &ids {
@@ -746,100 +675,68 @@ pub fn make(job: &Job, progress: &mut dyn FnMut(f32, &str)) -> Result<Report> {
             "An output file is outside the selected resources.".into(),
         ))
     };
-    let mut plan = BTreeMap::new();
-    let mut backups = Vec::new();
-    if !into {
-        for id in &ids {
-            let r = &ws.resources[*id];
-            for f in &r.files {
-                let p = r.root.join(&f.rel);
-                if !f.rel.starts_with(".garagekit-livery/") {
-                    plan.insert(root.join(relative(&p)?), fs::read(&p)?);
-                }
-            }
-        }
-    }
-    for (p, b) in &changes {
-        plan.insert(
-            if into {
-                p.clone()
-            } else {
-                root.join(relative(p)?)
-            },
-            b.clone(),
-        );
-    }
-    for (name, b) in dds {
-        plan.insert(root.join("dds").join(name), b);
-    }
     let instructions_path = root.join("HOW_TO_INSTALL.txt");
     let changes_path = root.join("WHAT_CHANGED.txt");
+    let summary = changes.keys().map(|p| {
+        let action = if expected.contains_key(p) { "Replace" } else { "Create" };
+        Ok(format!("{action} {}", relative(p)?.display()))
+    }).collect::<Result<Vec<_>>>()?.join("\r\n");
     let instructions = if into {
-        "Liveries installed. Restart the resource (or server), then select Livery in the mod shop. Backups are in this folder's backups directory. Remove the .bak suffix and restore them to their original relative paths to undo changes."
+        "Liveries installed. Restart each affected resource and select Livery in the mod shop.\r\nTo undo, stop the resources, follow RESTORE.txt in this folder to restore every backup and remove each new model, then restart. Preserve any later edits."
     } else {
-        "Copy this folder's resource files over the original resource, keeping the same folder layout. For split resources, copy each named resource folder over its matching resource. Restart the resource (or server), then select Livery in the mod shop. DDS files are optional artwork exports."
+        "Test this export on a copy of the server. Keep your originals backed up. Install only the files listed in WHAT_CHANGED.txt in the matching resources, keeping their folder layout. For split resources each top-level resource folder has its own files. Restart each affected resource. DDS artwork is optional."
     };
-    plan.insert(instructions_path.clone(), instructions.as_bytes().to_vec());
-    let summary = changes
-        .keys()
-        .map(|p| relative(p).map(|p| p.display().to_string()))
-        .collect::<Result<Vec<_>>>()?
-        .join("\n");
-    plan.insert(
-        changes_path.clone(),
-        format!("Changed files:\n{summary}\n\n{}\n", notes.join("\n")).into_bytes(),
-    );
-    // Refuse symlinks and stale/new destinations before any write. Snapshot backups first.
-    for p in plan.keys() {
-        let mut a = Some(p.as_path());
-        while let Some(v) = a {
-            if fs::symlink_metadata(v).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(Error(
-                    "Choose an output location without symbolic links.".into(),
-                ));
-            }
-            a = v.parent();
-        }
-        if p.exists() && !(into && overwrite.contains(p)) {
-            return Err(Error(format!(
-                "{} already exists and is not part of this change plan.",
-                p.display()
-            )));
-        }
+    let mut plan = BTreeMap::from([
+        (instructions_path.clone(), instructions.as_bytes().to_vec()),
+        (changes_path.clone(), format!("{summary}\r\n\r\n{}\r\n", notes.join("\r\n")).into_bytes()),
+    ]);
+    for (name, bytes) in dds {
+        plan.insert(root.join("dds").join(name), bytes);
     }
-    if into {
-        for p in changes.keys() {
-            if p.exists() {
-                let rel = relative(p)?;
-                let b = root
-                    .join("backups")
-                    .join(format!("{}.bak", rel.to_string_lossy()));
-                plan.insert(
-                    b.clone(),
-                    expected
-                        .get(p)
-                        .ok_or_else(|| Error("A changed file was not snapshotted.".into()))?
-                        .clone(),
-                );
+    let mut backups = Vec::new();
+    progress(0.9, "Writing liveries and metadata");
+    let written = if into {
+        let mut written = Vec::new();
+        for (path, bytes) in changes {
+            let original = expected.remove(&path);
+            let backup = if original.is_some() {
+                let rel = relative(&path)?;
+                Some(root.join("backups").join(format!("{}.bak", rel.to_string_lossy())))
+            } else { None };
+            if let Some(b) = batch.add(path.clone(), original, bytes, backup)? {
                 backups.push(b);
             }
+            written.push(path);
         }
-    }
-    progress(0.9, "Writing liveries and metadata");
-    let expected: BTreeMap<_, _> = if into {
-        expected
-            .into_iter()
-            .filter(|(p, _)| plan.contains_key(p))
-            .collect()
+        for (path, bytes) in plan {
+            batch.add(path.clone(), None, bytes, None)?;
+            written.push(path);
+        }
+        verify()?;
+        batch.commit()?;
+        written.push(batch.receipt());
+        written
     } else {
-        BTreeMap::new()
+        let mut copies = Vec::new();
+        for &id in &ids {
+            let r = &ws.resources[id];
+            for file in &r.files {
+                let path = r.path_of(file);
+                if changes.contains_key(&path) || garagekit_meta::storage::is_backup_or_staged(&file.name_lower) {
+                    continue;
+                }
+                let dest = root.join(relative(&path)?);
+                copies.push((path, dest));
+            }
+        }
+        for (path, bytes) in changes {
+            let destination = root.join(relative(&path)?);
+            if plan.insert(destination, bytes).is_some() {
+                return Err(Error("Two changes have the same export destination.".into()));
+            }
+        }
+        transaction::export(&root, &copies, plan, verify)?
     };
-    let (installed, cleanup_notes) = transaction::install(&plan, &expected)?;
-    notes.extend(cleanup_notes);
-    let written = installed
-        .into_iter()
-        .filter(|p| !backups.contains(p))
-        .collect();
     progress(1., "Liveries are ready");
     Ok(Report {
         written,

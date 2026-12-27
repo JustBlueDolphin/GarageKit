@@ -16,6 +16,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --workspace
-      - name: Build the app
-        run: cargo build --release -p garagekit
+        run: cargo test --workspace --locked
+      - name: Build and package the Windows app and MCP server
+        shell: pwsh
+        run: ./scripts/package-windows.ps1

@@ -313,6 +313,7 @@ impl SoundIndex {
             res: v.entry.res,
             file: ws.resources[v.entry.res].metas[v.entry.meta].rel.clone(),
             line: Some(e.line),
+            definition_span: None,
             detail: format!(
                 "{}: audioNameHash {}",
                 e.model_name,
@@ -329,6 +330,7 @@ impl SoundIndex {
                     res: p.res,
                     file: file.clone(),
                     line: None,
+                    definition_span: None,
                     detail: format!("audio provider {}", ws.resources[p.res].name),
                 });
             }
@@ -426,6 +428,7 @@ impl SoundIndex {
                             res: p.res,
                             file: file.clone(),
                             line: None,
+                            definition_span: None,
                             detail: format!(
                                 "suggested sound {name}, from {}",
                                 ws.resources[p.res].name

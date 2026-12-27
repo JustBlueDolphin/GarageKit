@@ -1,18 +1,36 @@
 name: Something looks wrong
 description: GarageKit showed a wrong result, an error, or crashed.
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Reproduce the problem on a disposable copy if you can. Remove private paths, names and
+        keys from text and screenshots. Keep paid or escrowed assets, server configurations,
+        recovery logs and private AI conversations out of this report.
+  - type: dropdown
+    id: feature
+    attributes:
+      label: Where did this happen?
+      options:
+        - Startup or opening a folder
+        - Scan or vehicle details
+        - Conflicts or repairs
+        - Packs or escrow filtering
+        - Liveries
+        - MCP connection or tools
+        - Other
   - type: textarea
     id: what
     attributes:
       label: What happened?
-      description: What you did, and what GarageKit did instead of what you expected.
+      description: Include the steps, expected result and actual result. For writes, mention any files that changed and whether you found a backup.
     validations:
       required: true
   - type: textarea
     id: message
     attributes:
       label: The message GarageKit showed
-      description: Copy the text exactly, or attach a screenshot.
+      description: Paste the message or attach a screenshot after removing private information.
   - type: input
     id: car
     attributes:
@@ -22,6 +40,11 @@ body:
     id: version
     attributes:
       label: GarageKit version
-      description: The version from the zip you downloaded, for example v0.1.1.
+      description: Check the title bar or ZIP name, for example 0.1.6-beta.1.
     validations:
       required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Test environment
+      description: Include the Windows version. Add the FiveM build, display scale or MCP client and enabled permissions if relevant.

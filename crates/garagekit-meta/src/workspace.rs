@@ -103,6 +103,8 @@ impl Workspace {
         let (ws, mut lua) = Self::build(root, resources, Some(cache));
         let mut next = ScanCache::new(root);
         for (ri, res) in ws.resources.iter().enumerate() {
+            // A sharing violation must not become a cached "unlocked" header.
+            if res.inventory_error.is_some() { continue; }
             for (fi, f) in res.files.iter().enumerate() {
                 let labels = lua.remove(&FileRef { res: ri, file: fi });
                 next.insert(&res.root.join(&f.rel), f.stamp(), ScanEntry { escrowed: f.escrowed, labels });

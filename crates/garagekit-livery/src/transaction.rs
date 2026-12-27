@@ -1,211 +1,100 @@
-//! Stage and flush all bytes before replacing anything; retain originals until commit.
+//! A new-folder export streams unchanged files into a private sibling.
+//! In-place jobs use the shared, backed-up WriteBatch instead.
 use crate::{Error, Result};
+use garagekit_meta::storage::{check_output, check_path, publish_folder};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
-pub fn install(
-    plan: &BTreeMap<PathBuf, Vec<u8>>,
-    expected: &BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<(Vec<PathBuf>, Vec<String>)> {
-    install_with(plan, expected, &mut || Ok(()))
-}
-fn install_with(
-    plan: &BTreeMap<PathBuf, Vec<u8>>,
-    expected: &BTreeMap<PathBuf, Vec<u8>>,
-    hook: &mut dyn FnMut() -> std::io::Result<()>,
-) -> Result<(Vec<PathBuf>, Vec<String>)> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf, bool, bool)> = Vec::new();
-    let verify = |p: &Path| -> Result<()> {
-        match expected.get(p) {
-            Some(bytes) => {
-                if fs::metadata(p)?.permissions().readonly() {
-                    return Err(Error(format!(
-                        "{} is read-only. Nothing was installed.",
-                        p.display()
-                    )));
-                }
-                if fs::read(p)? != *bytes {
-                    return Err(Error(format!(
-                        "{} changed since the scan. Scan again.",
-                        p.display()
-                    )));
-                }
-            }
-            None => {
-                if p.exists() {
-                    return Err(Error(format!(
-                        "{} already exists. Nothing was installed.",
-                        p.display()
-                    )));
-                }
-            }
+
+pub fn export(
+    root: &Path,
+    copies: &[(PathBuf, PathBuf)],
+    changed: BTreeMap<PathBuf, Vec<u8>>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<Vec<PathBuf>> {
+    if root.as_os_str().is_empty() {
+        return Err(Error("Choose an output folder.".into()));
+    }
+    check_output(root)?;
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".garagekit-export-")
+        .tempdir_in(parent)?;
+    let mut written = vec![];
+    let mut names = HashSet::new();
+    let mut prepare = |destination: &Path| -> Result<PathBuf> {
+        let rel = destination
+            .strip_prefix(root)
+            .map_err(|_| Error("An export file is outside the chosen folder.".into()))?;
+        if rel.as_os_str().is_empty()
+            || !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !names.insert(rel.to_string_lossy().to_ascii_lowercase())
+        {
+            return Err(Error(format!(
+                "Invalid or duplicate export path {}.",
+                destination.display()
+            )));
         }
-        Ok(())
+        let path = stage.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap())?;
+        written.push(destination.to_owned());
+        Ok(path)
     };
-    let result = (|| -> Result<()> {
-        for (i, (p, bytes)) in plan.iter().enumerate() {
-            verify(p)?;
-            fs::create_dir_all(p.parent().unwrap())?;
-            let stage = p.with_file_name(format!(".gk-stage-{nonce}-{i}"));
-            let old = p.with_file_name(format!(".gk-old-{nonce}-{i}"));
-            if old.exists() {
-                return Err(Error("A transaction journal already exists. Retry.".into()));
-            }
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&stage)?;
-            staged.push((p.clone(), stage.clone(), old, false, false));
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        for (p, _, _, _, _) in &staged {
-            verify(p)?;
-        }
-        for (p, stage, old, moved, installed) in &mut staged {
-            hook()?;
-            verify(p)?;
-            if expected.contains_key(p) {
-                fs::rename(&*p, &*old)?;
-                *moved = true;
-            }
-            fs::rename(&*stage, &*p)?;
-            *installed = true;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let mut rollback = Vec::new();
-        for (p, stage, old, moved, installed) in staged.iter().rev() {
-            if *installed {
-                if let Err(e) = fs::remove_file(p) {
-                    rollback.push(format!("{}: {e}", p.display()));
-                    continue;
-                }
-            }
-            if *moved {
-                if let Err(e) = fs::rename(old, p) {
-                    rollback.push(format!(
-                        "restore {} from {}: {e}",
-                        p.display(),
-                        old.display()
-                    ));
-                }
-            }
-            if stage.exists() {
-                if let Err(e) = fs::remove_file(stage) {
-                    rollback.push(e.to_string());
-                }
-            }
-        }
-        return if rollback.is_empty() {
-            Err(error)
-        } else {
-            Err(Error(format!(
-                "{error}\nRecovery required: {}",
-                rollback.join("; ")
-            )))
-        };
+    for (source, destination) in copies {
+        check_path(source)?;
+        let staged = prepare(destination)?;
+        fs::copy(source, &staged)
+            .map_err(|e| Error(format!("Couldn't copy {} ({e}).", source.display())))?;
     }
-    let mut notes = Vec::new();
-    for (_, _, old, moved, _) in &staged {
-        if *moved {
-            if let Err(e) = fs::remove_file(old) {
-                notes.push(format!(
-                    "Installed successfully; could not remove recovery copy {}: {e}",
-                    old.display()
-                ));
-            }
-        }
+    for (destination, bytes) in changed {
+        fs::write(prepare(&destination)?, bytes)?;
     }
-    Ok((plan.keys().cloned().collect(), notes))
+    verify()?;
+    publish_folder(stage.path(), root)?;
+    Ok(written)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn change_during_commit_rolls_back_previous_swaps() {
-        let t = tempfile::tempdir().unwrap();
-        let a = t.path().join("a");
-        let b = t.path().join("b");
-        fs::write(&a, b"a").unwrap();
-        fs::write(&b, b"b").unwrap();
-        let expected = BTreeMap::from([(a.clone(), b"a".to_vec()), (b.clone(), b"b".to_vec())]);
-        let plan = BTreeMap::from([(a.clone(), b"new".to_vec()), (b.clone(), b"new".to_vec())]);
-        let mut n = 0;
-        let error = install_with(&plan, &expected, &mut || {
-            n += 1;
-            if n == 2 {
-                fs::write(&b, b"external edit")?;
-            }
-            Ok(())
+    fn staged_export_handles_empty_folders_and_never_replaces_an_unrelated_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"unchanged").unwrap();
+        let out = temp.path().join("export");
+        fs::create_dir(&out).unwrap();
+        let copies = [(source, out.join("stream/model.yft"))];
+        let files = BTreeMap::from([(out.join("carcols.meta"), b"updated".to_vec())]);
+        let err = export(&out, &copies, files.clone(), || {
+            Err(Error("stale snapshot".into()))
         })
         .unwrap_err();
-        assert!(error.to_string().contains("changed since"));
-        assert_eq!(fs::read(a).unwrap(), b"a");
-        assert_eq!(fs::read(b).unwrap(), b"external edit");
-        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2);
-    }
-    #[test]
-    fn rollback_after_installed_original_and_new_file() {
-        let t = tempfile::tempdir().unwrap();
-        let a = t.path().join("a");
-        let b = t.path().join("b");
-        let c = t.path().join("c");
-        fs::write(&a, b"original").unwrap();
-        fs::write(&c, b"last").unwrap();
-        let expected = BTreeMap::from([
-            (a.clone(), b"original".to_vec()),
-            (c.clone(), b"last".to_vec()),
-        ]);
-        let plan = BTreeMap::from([
-            (a.clone(), b"changed".to_vec()),
-            (b.clone(), b"new".to_vec()),
-            (c.clone(), b"changed".to_vec()),
-        ]);
-        let mut n = 0;
+        assert!(err.0.contains("stale"));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
         assert!(
-            install_with(&plan, &expected, &mut || {
-                n += 1;
-                if n == 3 {
-                    Err(std::io::Error::other("simulated disk failure"))
-                } else {
-                    Ok(())
-                }
+            export(&out, &copies, files.clone(), || {
+                fs::write(out.join("mine"), b"external")?;
+                Ok(())
             })
             .is_err()
         );
-        assert_eq!(fs::read(a).unwrap(), b"original");
-        assert!(!b.exists());
-        assert_eq!(fs::read(c).unwrap(), b"last");
-        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2);
-    }
-    #[test]
-    fn readonly_and_stale_originals_never_change_other_files() {
-        let t = tempfile::tempdir().unwrap();
-        let a = t.path().join("a");
-        let b = t.path().join("b");
-        fs::write(&a, b"a").unwrap();
-        fs::write(&b, b"b").unwrap();
-        let expected = BTreeMap::from([(a.clone(), b"a".to_vec()), (b.clone(), b"b".to_vec())]);
-        let plan = BTreeMap::from([(a.clone(), b"new".to_vec()), (b.clone(), b"new".to_vec())]);
-        let mut perms = fs::metadata(&b).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&b, perms.clone()).unwrap();
-        assert!(install(&plan, &expected).is_err());
-        assert_eq!(fs::read(&a).unwrap(), b"a");
-        perms.set_readonly(false);
-        fs::set_permissions(&b, perms).unwrap();
-        fs::write(&b, b"stale").unwrap();
-        assert!(install(&plan, &expected).is_err());
-        assert_eq!(fs::read(&a).unwrap(), b"a");
-        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2);
+        assert_eq!(fs::read(out.join("mine")).unwrap(), b"external");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        let fresh = temp.path().join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        let copied = [(copies[0].0.clone(), fresh.join("stream/model.yft"))];
+        let written = export(&fresh, &copied, BTreeMap::new(), || Ok(())).unwrap();
+        assert_eq!(written, [fresh.join("stream/model.yft")]);
+        assert_eq!(fs::read(&written[0]).unwrap(), b"unchanged");
     }
 }

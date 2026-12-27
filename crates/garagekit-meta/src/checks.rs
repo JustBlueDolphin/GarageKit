@@ -194,6 +194,9 @@ pub fn meta_problem(res: &Resource, meta: usize) -> Option<String> {
 /// Problems with a resource as a whole, including metas too broken to yield any car.
 pub fn resource_issues(res: &Resource) -> Vec<Issue> {
     let mut out = Vec::new();
+    if let Some(e) = &res.inventory_error {
+        out.push(issue(Level::Error, format!("The scan of {} is incomplete ({e}). Close any app locking the files and reload before making changes.", res.name)));
+    }
     match &res.manifest {
         None => {
             let i = issue(Level::Warning, format!("{} has no fxmanifest.lua, so FiveM won't start it. It looks like a loose download.", res.name));

@@ -17,7 +17,8 @@
 //! Conflicts are errors that block writing; warnings are advisory. Label Lua is copied verbatim.
 
 use crate::{
-    checks::Level,
+    checks::{Level, fivem_match},
+    storage::{check_output, publish_folder, same_file_contents},
     fixes::{self, IdKind},
     metas::{self, MetaFile, MetaKind},
     resource::{FileKind, Resource},
@@ -28,7 +29,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +114,38 @@ pub struct PackSet {
     pub issues: Vec<PackIssue>,
     /// The chosen fixes that changed something in this plan.
     pub fixed: Vec<PackFix>,
+    #[serde(skip)]
+    inputs: Vec<PackInput>,
+}
+
+/// A resource can be updated or become escrowed while the check is on screen.
+/// Keep only the file list and stamps, not another copy of its parsed metadata.
+#[derive(Debug, Clone)]
+struct PackInput {
+    root: PathBuf,
+    files: Vec<(String, crate::cache::Stamp)>,
+}
+
+impl PackInput {
+    fn check(&self) -> io::Result<()> {
+        crate::storage::check_path(&self.root)?;
+        let changed = || io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} changed since the scan. Reload the resources and check the pack again.", self.root.display()),
+        );
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(changed());
+        }
+        let files = crate::resource::checked_inventory(&self.root)?;
+        if files.iter().any(|f| f.escrowed || f.kind == FileKind::Fxap) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("{} is now escrowed. Reload and leave it out of the pack.", self.root.display())));
+        }
+        if files.len() != self.files.len() || files.iter().zip(&self.files).any(|(f, (rel, stamp))| f.rel != *rel || f.stamp() != *stamp) {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 
 impl PackSet {
@@ -150,9 +182,40 @@ impl PackSet {
     }
 }
 
-/// FiveM wildcards, case-folded: when carrying declarations over, matching too much is harmless.
-fn matches(pattern: &str, path: &str) -> bool {
-    crate::checks::fivem_match(&pattern.to_ascii_lowercase(), &path.to_ascii_lowercase())
+/// Loose downloads do not have a manifest yet. For a resource with one,
+/// never turn a backup or dormant data file into an active definition.
+fn active_meta(r: &Resource, mi: usize) -> bool {
+    let Some(man) = &r.manifest else { return true };
+    let m = &r.metas[mi];
+    if m.kind.data_file_type().is_some() {
+        return crate::checks::meta_problem(r, mi).is_none();
+    }
+    man.files.iter().any(|p| fivem_match(p, &m.rel))
+        && man.data_files.iter().any(|d| !is_audio(&d.kind) && fivem_match(&d.path, &m.rel))
+}
+
+pub fn client_label_candidate(r: &Resource, rel: &str) -> bool {
+    r.manifest.as_ref().is_some_and(|m|
+        m.client_scripts.iter().any(|p| fivem_match(p, rel))
+            && !m.server_scripts.iter().chain(&m.shared_scripts).any(|p| fivem_match(p, rel)))
+}
+
+/// A reference with no matching local provider could belong to either side
+/// of a clash. Do not guess which provider a third resource intended.
+fn can_rename(ws: &Workspace, kind: IdKind, old: &str) -> bool {
+    if kind == IdKind::Kit {
+        return true;
+    }
+    ws.resources.iter().all(|r| {
+        let active = || r.metas.iter().enumerate().filter(|(i, _)| active_meta(r, *i)).map(|(_, m)| m);
+        !active().any(|m| !fixes::refs_to(kind, m, old).is_empty()) || active().any(|m| match kind {
+            IdKind::KitName => m.data.kits.iter().any(|k| k.kit_name.eq_ignore_ascii_case(old)),
+            IdKind::HandlingName => m.data.handling.iter().any(|h| h.handling_name.eq_ignore_ascii_case(old)),
+            IdKind::Siren => m.data.sirens.iter().any(|b| b.id.is_some_and(|i| i.to_string() == old)),
+            IdKind::Light => m.data.lights.iter().any(|b| b.id.is_some_and(|i| i.to_string() == old)),
+            IdKind::Kit => unreachable!(),
+        })
+    })
 }
 
 fn quote(s: &str) -> String {
@@ -163,12 +226,11 @@ fn quote(s: &str) -> String {
 /// Two resources defining one name or ID is only a conflict when the definitions differ; an identical
 /// copy (the same car in two packs) loads the same data either way. Whitespace is ignored.
 fn clash(seen: &mut HashMap<String, (usize, String)>, key: &str, ri: usize, body: &str) -> Option<usize> {
-    let body: String = body.split_whitespace().collect();
     match seen.get(key) {
-        Some((first, b)) if *b != body => Some(*first),
+        Some((first, b)) if b != body && crate::conflicts::canonical(b) != crate::conflicts::canonical(body) => Some(*first),
         Some(_) => None,
         None => {
-            seen.insert(key.into(), (ri, body));
+            seen.insert(key.into(), (ri, body.to_owned()));
             None
         }
     }
@@ -178,13 +240,12 @@ fn clash(seen: &mut HashMap<String, (usize, String)>, key: &str, ri: usize, body
 #[allow(clippy::too_many_arguments)]
 fn clash_error(set: &mut PackSet, ws: &Workspace, accepted: &HashSet<String>, key: String, first: usize, ri: usize, consequence: &str, rename: Option<PackFix>) {
     let (a, b) = (&ws.resources[first].name, &ws.resources[ri].name);
-    let anyway = PackFix::Accept { key: key.clone(), label: "Pack it anyway (the first one wins)".into() };
     let leave = |res: usize, name: &String| PackFix::LeaveOut { res, resource: name.clone() };
     if first == ri {
         // Alone, the resource already loads this way.
-        set.problem(accepted, format!("Duplicate {key} in {b}, defined differently twice. {consequence}"), vec![anyway, leave(ri, b)]);
+        set.problem(accepted, format!("Duplicate {key} in {b}, defined differently twice. {consequence}"), vec![leave(ri, b)]);
     } else {
-        let fixes = rename.into_iter().chain([leave(ri, b), leave(first, a), anyway]).collect();
+        let fixes = rename.into_iter().chain([leave(ri, b), leave(first, a)]).collect();
         set.problem(accepted, format!("Duplicate {key} in {a} and {b}, defined differently. {consequence}"), fixes);
     }
 }
@@ -193,7 +254,11 @@ fn clash_error(set: &mut PackSet, ws: &Workspace, accepted: &HashSet<String>, ke
 /// touch. `None` when they touch nothing, or something can't be changed safely or reads back differently.
 fn edited_metas(r: &Resource, renames: &[(IdKind, String, String)]) -> Option<Vec<Option<MetaFile>>> {
     let mut out = vec![];
-    for m in &r.metas {
+    for (mi, m) in r.metas.iter().enumerate() {
+        if !active_meta(r, mi) {
+            out.push(None);
+            continue;
+        }
         let mut edits: Vec<(std::ops::Range<usize>, &str)> = vec![];
         if m.error.is_none() {
             let d = &m.data;
@@ -205,7 +270,7 @@ fn edited_metas(r: &Resource, renames: &[(IdKind, String, String)]) -> Option<Ve
                         blocks.iter().filter(|b| b.id.is_some_and(|i| i.to_string() == *old)).map(|b| (&b.span, old.as_str())).collect()
                     }
                     IdKind::HandlingName => d.handling.iter().filter(|h| h.handling_name.eq_ignore_ascii_case(old)).map(|h| (&h.span, h.handling_name.as_str())).collect(),
-                    IdKind::KitName => return None,
+                    IdKind::KitName => d.kits.iter().filter(|k| k.kit_name.eq_ignore_ascii_case(old)).map(|k| (&k.span, k.kit_name.as_str())).collect(),
                 };
                 for (span, raw) in blocks {
                     edits.push((fixes::value_range(&m.text, span, kind.tag(), raw)?, new));
@@ -268,8 +333,9 @@ impl Proposer<'_> {
     fn propose(&mut self, kind: IdKind, ri: usize, old: &str) -> Option<PackFix> {
         let (ws, chosen) = (self.ws, &self.chosen);
         let r = ws.resources.get(ri)?;
+        if !can_rename(ws, kind, old) { return None; }
         let new = if kind.is_name() {
-            let names = self.names.get_or_insert_with(|| ws.handling_index.keys().cloned().chain(chosen.iter().map(|(_, n)| n.to_ascii_lowercase())).collect());
+            let names = self.names.get_or_insert_with(|| ws.handling_index.keys().chain(ws.kit_index.keys()).cloned().chain(chosen.iter().map(|(_, n)| n.to_ascii_lowercase())).collect());
             fixes::free_name(names, old)
         } else {
             let used = self.used.entry(kind).or_insert_with(|| {
@@ -310,6 +376,16 @@ const GLOBBED: [MetaKind; 7] = [
 /// Audio data declarations: (type, file suffix after the logical `.dat` path, short name).
 const AUDIO_DATA: [(&str, &str, &str); 3] =
     [("AUDIO_GAMEDATA", "151.rel", "game"), ("AUDIO_SOUNDDATA", "54.rel", "sounds"), ("AUDIO_SYNTHDATA", "10.rel", "amp")];
+
+fn declared_audio(pattern: &str, rel: &str, suffix: &str) -> bool {
+    rel.to_ascii_lowercase().ends_with(suffix)
+        && (fivem_match(pattern, &rel[..rel.len() - suffix.len()]) || fivem_match(pattern, rel))
+}
+
+fn wave_folder<'a>(pattern: &str, rel: &'a str) -> Option<&'a str> {
+    let (folder, file) = rel.rsplit_once('/')?;
+    (file.to_ascii_lowercase().ends_with(".awc") && fivem_match(pattern.trim_end_matches('/'), folder)).then_some(folder)
+}
 
 fn is_audio(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("AUDIO_WAVEPACK") || AUDIO_DATA.iter().any(|(k, _, _)| kind.eq_ignore_ascii_case(k))
@@ -360,6 +436,20 @@ struct WaveFile {
     source: PathBuf,
 }
 
+// Folder as published, resource of origin and the complete set of wave files.
+type WavePack = (String, String, Vec<WaveFile>);
+type WavePacks = BTreeMap<(String, usize), WavePack>;
+
+/// A pack name is both a Windows folder and a single token in a FiveM ensure line.
+pub fn valid_name(name: &str) -> bool {
+    if !(1..=120).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(upper.len() == 4 && matches!(&upper[..3], "COM" | "LPT") && upper.as_bytes()[3].is_ascii_digit())
+}
+
 /// Plan a pack set without writes: the cars of `resources` split into `split` vehicle packs by
 /// name (balanced by size), plus `<name>_audio` for their engine sounds. Repeated indices are ignored.
 pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> PackSet {
@@ -369,7 +459,11 @@ pub fn plan(ws: &Workspace, resources: &[usize], name: &str, split: usize) -> Pa
 /// [`plan`], with the chosen `fixes` (from the issues of an earlier plan) made in the packed copy.
 /// The original resources are never changed. Fixes that no longer apply are ignored.
 pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize, chosen: &[PackFix]) -> PackSet {
-    let mut set = PackSet { name: name.into(), packs: vec![], issues: vec![], fixed: vec![] };
+    let mut set = PackSet { name: name.into(), packs: vec![], issues: vec![], fixed: vec![], inputs: vec![] };
+    if !valid_name(name) {
+        set.issue(Level::Error, "Use 1–120 letters, numbers, hyphens or underscores. Avoid Windows device names like CON and LPT1.".into());
+        return set;
+    }
     let accepted: HashSet<String> = chosen.iter().filter_map(|f| if let PackFix::Accept { key, .. } = f { Some(key.clone()) } else { None }).collect();
     let mut renames: HashMap<usize, Vec<(IdKind, String, String)>> = HashMap::new();
     for f in chosen {
@@ -391,7 +485,7 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
     let mut units: Vec<Unit> = Vec::new();
     let mut audio: Vec<AudioData> = Vec::new();
     // (folder name lowercase, input) -> (folder name, resource name, files)
-    let mut waves: BTreeMap<(String, usize), (String, String, Vec<WaveFile>)> = BTreeMap::new();
+    let mut waves = WavePacks::new();
     let mut dropped = 0usize;
     for &ri in resources {
         if !selected.insert(ri) {
@@ -407,17 +501,26 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
             set.issue(Level::Info, format!("{} was left out of the pack, as you chose.", r.name));
             continue;
         }
-        if r.escrowed_files().next().is_some() {
-            set.problem(&accepted, format!("{} was excluded: Asset Escrow is bound to its resource name, so its encrypted files cannot work in this pack.", r.name), vec![leave]);
+        // The picker normally filters these out. An explicit selection must not
+        // copy even the unencrypted files of a locked resource, including audio.
+        if r.is_escrowed() {
+            set.problem(&accepted, format!("{} is escrowed. Leave it out of this pack and keep it running separately.", r.name), vec![leave]);
             continue;
         }
-        // A key file with nothing encrypted (escrow can't encrypt audio, e.g. Gabz's sounds) could be
-        // packed, but a bought resource is best left as its author shipped it.
-        if r.has_fxap() {
-            set.issue(Level::Info, format!("{} was kept as it is: it comes with an Asset Escrow key file, so GarageKit leaves it alone. Keep it running on its own; its sounds still count towards FiveM's audio limit (see Conflicts).", r.name));
+        if let Some(error) = r.manifest.as_ref().and_then(|m| m.unreadable.as_ref()) {
+            set.problem(&accepted, format!("{} has an unreadable manifest ({error}). Repair it before packing.", r.name), vec![leave]);
             continue;
         }
-        let cars: Vec<&str> = ws.vehicles.iter().filter(|v| v.res == ri).map(|v| v.model.as_str()).collect();
+        if let Some(e) = &r.inventory_error {
+            set.problem(&accepted, format!("The scan of {} is incomplete ({e}). Close other apps and reload before packing.", r.name), vec![leave]);
+            continue;
+        }
+        set.inputs.push(PackInput {
+            root: r.root.clone(),
+            files: r.files.iter().map(|f| (f.rel.clone(), f.stamp())).collect(),
+        });
+        let active: Vec<_> = r.metas.iter().enumerate().map(|(i, _)| active_meta(r, i)).collect();
+        let cars: Vec<&str> = ws.vehicles.iter().filter(|v| v.res == ri && active[v.entry.meta]).map(|v| v.model.as_str()).collect();
         let lower: HashSet<String> = cars.iter().map(|c| c.to_ascii_lowercase()).collect();
         // Named after the resource's main car (its shortest spawn name), like [gb_811s2].
         let main = cars.iter().min_by_key(|c| (c.len(), c.to_ascii_lowercase())).map(|c| folder_name(c)).unwrap_or_else(|| folder_name(&r.name));
@@ -442,8 +545,9 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
         let mut used = HashSet::new();
         let mut remap: HashMap<String, String> = HashMap::new();
         let mut per_kind: HashMap<MetaKind, usize> = HashMap::new();
+        let mut range_issues = HashSet::new();
         // The chosen renames that still apply, made together in this resource's packed metas.
-        let mine: Vec<(IdKind, String, String)> = renames.get(&ri).map(|v| v.iter().filter(|r1| edited_metas(r, std::slice::from_ref(*r1)).is_some()).cloned().collect()).unwrap_or_default();
+        let mine: Vec<(IdKind, String, String)> = renames.get(&ri).map(|v| v.iter().filter(|r1| can_rename(ws, r1.0, &r1.1) && edited_metas(r, std::slice::from_ref(*r1)).is_some()).cloned().collect()).unwrap_or_default();
         let edited = if mine.is_empty() { None } else { edited_metas(r, &mine) };
         if edited.is_some() {
             for (kind, old, new) in &mine {
@@ -452,6 +556,10 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
             }
         }
         for (mi, m) in r.metas.iter().enumerate() {
+            if !active[mi] {
+                set.issue(Level::Warning, format!("{}/{} was left out because its manifest does not load it. Register it first if needed.", r.name, m.rel));
+                continue;
+            }
             if let Some(e) = &m.error {
                 let anyway = PackFix::Accept { key: format!("{}/{}", r.name, m.rel), label: "Pack without that file".into() };
                 set.problem(&accepted, format!("{}/{} was left out because its XML cannot be read: {e}. Its settings will be missing.", r.name, m.rel), vec![anyway, leave.clone()]);
@@ -462,10 +570,48 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
             }
             let m = edited.as_ref().and_then(|e| e[mi].as_ref()).unwrap_or(m);
             let d = &m.data;
+            // Check the effective values, after any packed-copy repairs. A
+            // reference alone must never cause a replacement ID to be invented.
+            let mut range = |kind: IdKind, raw: &str, severity: Level| {
+                if !range_issues.insert((kind, raw.to_owned())) { return; }
+                let what = format!("{}/{} uses {} ID {raw}", r.name, m.rel, kind.noun());
+                if severity == Level::Warning {
+                    set.issue(severity, format!("{what}. Every client needs support for extended siren IDs."));
+                    return;
+                }
+                let range = match kind {
+                    IdKind::Kit => "0–65535",
+                    IdKind::Siren => "1–254, or 256–65534 on compatible clients",
+                    _ => "0–255",
+                };
+                let fixes = prop.rename(kind, ri, raw).into_iter().chain([leave.clone()]).collect();
+                set.problem(&accepted, format!("{what}, outside the supported range ({range}). Review it before packing."), fixes);
+            };
+            for k in &d.kits {
+                if let Some(raw) = &k.id_raw && crate::conflicts::invalid_kit_id(k.id) {
+                    range(IdKind::Kit, raw, Level::Error);
+                }
+            }
+            for (kind, entries) in [(IdKind::Siren, &d.sirens), (IdKind::Light, &d.lights)] {
+                let siren = kind == IdKind::Siren;
+                let defs = entries.iter().filter_map(|b| b.id).map(|id| (id, true));
+                let refs = d.variations.iter().filter_map(|v| if siren { v.siren_settings } else { v.light_settings }).map(|id| (id, false));
+                for (id, definition) in defs.chain(refs) {
+                    if let Some(level) = crate::conflicts::setting_level(siren, id, definition) {
+                        range(kind, &id.to_string(), level);
+                    }
+                }
+            }
             for v in &d.vehicles {
                 let key = format!("spawn name {}", v.model_name.to_ascii_lowercase());
                 if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &v.span)) {
                     clash_error(&mut set, ws, &accepted, key, first, ri, "Only one car definition will win.", None);
+                }
+            }
+            for v in &d.variations {
+                let key = format!("variation for {}", v.model_name.to_ascii_lowercase());
+                if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &v.span)) {
+                    clash_error(&mut set, ws, &accepted, key, first, ri, "Cars may use the wrong mods or settings.", None);
                 }
             }
             for h in &d.handling {
@@ -476,6 +622,11 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                 }
             }
             for k in &d.kits {
+                let key = format!("mod kit name {}", k.kit_name.to_ascii_lowercase());
+                if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &k.span)) {
+                    let fix = if first == ri { None } else { prop.rename(IdKind::KitName, ri, &k.kit_name) };
+                    clash_error(&mut set, ws, &accepted, key, first, ri, "Cars may use the wrong mod kit.", fix);
+                }
                 if let Some(id) = k.id {
                     let key = format!("mod kit id {id}");
                     if let Some(first) = clash(&mut ids, &key, ri, span_text(&m.text, &k.span)) {
@@ -511,36 +662,38 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                 }
                 dest
             };
-            remap.insert(m.rel.to_ascii_lowercase(), dest.clone());
+            remap.insert(m.rel.clone(), dest.clone());
             unit.bytes += m.text.len() as u64;
             unit.texts.push((dest, m.text.clone()));
         }
         let decls = r.manifest.as_ref().map(|m| m.data_files.as_slice()).unwrap_or(&[]);
+        let listed = |rel: &str| r.manifest.as_ref().is_some_and(|m| m.files.iter().any(|p| fivem_match(p, rel)));
         for f in &r.files {
             if f.kind == FileKind::Fxap || f.name_lower == "fxmanifest.lua" || f.name_lower == "__resource.lua" || r.metas.iter().any(|m| m.rel == f.rel) {
+                continue;
+            }
+            if crate::storage::is_backup_or_staged(&f.name_lower) {
+                set.issue(Level::Info, format!("{}/{} was left out as a backup or temporary file.", r.name, f.rel));
                 continue;
             }
             let src = r.path_of(f);
             let rel_lower = f.rel.to_ascii_lowercase();
             // Audio data and wavepacks go to the set's audio resource.
-            let audio_data = |rel: &str| AUDIO_DATA.iter().find(|(k, s, _)| decls.iter().any(|d| d.kind.eq_ignore_ascii_case(k) && matches(&format!("{}{s}", d.path), rel)));
+            let audio_data = |rel: &str| AUDIO_DATA.iter().find(|(k, s, _)| decls.iter().any(|d| d.kind.eq_ignore_ascii_case(k) && listed(rel) && declared_audio(&d.path, rel, s)));
             if let Some(&(kind, _, _)) = audio_data(&f.rel) {
                 let side = format!("{}nametable", &f.rel[..f.rel.len() - 3]);
-                let nametable = r.files.iter().find(|n| n.rel.eq_ignore_ascii_case(&side)).map(|n| r.path_of(n));
-                audio.push(AudioData { kind, file_name: base_name(&f.rel).to_string(), source: src, nametable });
+                let nametable = r.files.iter().find(|n| listed(&n.rel) && n.rel.eq_ignore_ascii_case(&side)).map(|n| r.path_of(n));
+                audio.push(AudioData { kind, file_name: f.name_lower.clone(), source: src, nametable });
                 continue;
             }
             if f.kind == FileKind::AudioNametable && rel_lower.ends_with(".nametable") && audio_data(&format!("{}rel", &f.rel[..f.rel.len() - 9])).is_some() {
                 continue;
             }
-            if let Some(d) = decls.iter().find(|d| d.kind.eq_ignore_ascii_case("AUDIO_WAVEPACK") && rel_lower.starts_with(&format!("{}/", d.path.trim_end_matches('/').to_ascii_lowercase()))) {
-                let dir_rel = d.path.trim_end_matches('/');
-                let dir = base_name(dir_rel).to_string();
-                waves
-                    .entry((dir.to_ascii_lowercase(), ri))
-                    .or_insert_with(|| (dir.clone(), r.name.clone(), vec![]))
-                    .2
-                    .push(WaveFile { rest: f.rel[dir_rel.len() + 1..].to_string(), source: src });
+            if listed(&f.rel) && let Some(dir_rel) = decls.iter()
+                .filter(|d| d.kind.eq_ignore_ascii_case("AUDIO_WAVEPACK")).find_map(|d| wave_folder(&d.path, &f.rel)) {
+                let dir = base_name(dir_rel).to_ascii_lowercase();
+                waves.entry((dir.clone(), ri)).or_insert_with(|| (dir, r.name.clone(), vec![]))
+                    .2.push(WaveFile { rest: f.name_lower.clone(), source: src });
                 continue;
             }
             // Outside stream/ FiveM never streams a file (e.g. backups), so neither does the pack;
@@ -550,7 +703,7 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                     // Different sizes are different files, without reading either.
                     let same = match fs::metadata(first) {
                         Ok(m) if m.len() != f.size => Ok(false),
-                        _ => fs::read(first).and_then(|a| fs::read(&src).map(|b| a == b)),
+                        _ => same_file_contents(first, &src),
                     };
                     let fixes = || {
                         let keep = PackFix::Accept { key: format!("stream file {}", f.name_lower), label: "Keep the first copy".into() };
@@ -560,7 +713,7 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                     match same {
                         Ok(true) => {}
                         Ok(false) => set.problem(&accepted, format!("Stream file {} has different content in {} and {}. FiveM streams by filename; only the first copy was kept, so the other car may look wrong.", f.name_lower, first.display(), src.display()), fixes()),
-                        Err(_) => set.problem(&accepted, format!("Cannot compare stream file {}. Only the first copy was kept; check the source files.", src.display()), fixes()),
+                        Err(e) => set.problem(&accepted, format!("Cannot compare stream file {} ({e}). Check the source files.", src.display()), vec![leave.clone()]),
                     }
                     continue;
                 }
@@ -578,29 +731,29 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                     ""
                 };
                 let dest = unique(&mut used, format!("stream/[{folder}]/{class}{}", f.name_lower));
-                remap.insert(rel_lower, dest.clone());
+                remap.insert(f.rel.clone(), dest.clone());
                 unit.bytes += f.size;
                 unit.copies.push(CopyFile { source: src, destination: dest });
                 continue;
             }
-            let server = r.manifest.as_ref().is_some_and(|m| m.server_scripts.iter().any(|s| matches(s, &f.rel)));
             let code = f.kind == FileKind::Lua || [".js", ".dll", ".cs"].iter().any(|ext| f.name_lower.ends_with(ext));
             if code {
-                let label = !server && f.kind == FileKind::Lua && fs::read_to_string(&src).is_ok_and(|s| !crate::labels::scan_lua(&s).is_empty());
+                let label = f.kind == FileKind::Lua && client_label_candidate(r, &f.rel) && fs::read_to_string(&src).is_ok_and(|s| !crate::labels::scan_lua(&s).is_empty());
                 if label {
-                    let dest = unique(&mut used, format!("data/[{folder}]/{}", base_name(&f.rel)));
+                    let dest = unique(&mut used, format!("data/[{folder}]/{}", f.name_lower));
+                    set.issue(Level::Info, format!("{}/{} stays active as {dest}. Review the entire client script, including any code besides labels.", r.name, f.rel));
                     unit.lua = true;
                     unit.bytes += f.size;
                     unit.copies.push(CopyFile { source: src, destination: dest });
                 } else {
-                    set.issue(Level::Warning, format!("{}/{} was left out: server scripts and other code are not merged. Features provided by that script will be missing.", r.name, f.rel));
+                    set.issue(Level::Warning, format!("{}/{} was left out: only registered client label scripts are merged. Other script features will be missing.", r.name, f.rel));
                 }
                 continue;
             }
             // Other data files the manifest loads keep their place under the car's folder.
-            if decls.iter().any(|d| !is_audio(&d.kind) && matches(&d.path, &f.rel)) {
+            if listed(&f.rel) && decls.iter().any(|d| !is_audio(&d.kind) && fivem_match(&d.path, &f.rel)) {
                 let dest = unique(&mut used, format!("data/[{folder}]/{}", f.rel));
-                remap.insert(rel_lower, dest.clone());
+                remap.insert(f.rel.clone(), dest.clone());
                 unit.bytes += f.size;
                 unit.copies.push(CopyFile { source: src, destination: dest });
                 continue;
@@ -614,16 +767,15 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
                     continue;
                 }
                 let found: Vec<String> = if let Some((_, suffix, _)) = AUDIO_DATA.iter().find(|(k, _, _)| df.kind.eq_ignore_ascii_case(k)) {
-                    r.files.iter().filter(|f| matches(&format!("{}{suffix}", df.path), &f.rel)).map(|f| f.rel.clone()).collect()
+                    r.files.iter().filter(|f| listed(&f.rel) && declared_audio(&df.path, &f.rel, suffix)).map(|f| f.rel.clone()).collect()
                 } else if df.kind.eq_ignore_ascii_case("AUDIO_WAVEPACK") {
-                    let dir = format!("{}/", df.path.trim_end_matches('/').to_ascii_lowercase());
-                    r.files.iter().filter(|f| f.rel.to_ascii_lowercase().starts_with(&dir)).map(|f| f.rel.clone()).take(1).collect()
+                    r.files.iter().filter(|f| listed(&f.rel) && wave_folder(&df.path, &f.rel).is_some()).map(|f| f.rel.clone()).take(1).collect()
                 } else {
-                    remap.iter().filter(|(rel, _)| matches(&df.path, rel)).map(|(_, dest)| dest.clone()).collect()
+                    remap.iter().filter(|(rel, _)| fivem_match(&df.path, rel)).map(|(_, dest)| dest.clone()).collect()
                 };
                 if found.is_empty() {
-                    // Info: nothing changes in game, and old car packs often list files they never shipped.
-                    set.issue(Level::Info, format!("{}/{} ({}) matches no file in that resource, so it was left out of the pack. It couldn't have been loading before either.", r.name, df.path, df.kind));
+                    set.issue(if is_audio(&df.kind) { Level::Warning } else { Level::Info },
+                        format!("{}/{} ({}) matches no file listed for download and was left out of the pack.", r.name, df.path, df.kind));
                     continue;
                 }
                 if is_audio(&df.kind) {
@@ -675,6 +827,9 @@ pub fn plan_fixed(ws: &Workspace, resources: &[usize], name: &str, split: usize,
     if !audio.is_empty() || !waves.is_empty() {
         let p = audio_pack(&mut set, &accepted, name, audio, waves);
         set.packs.push(p);
+    }
+    if set.packs.is_empty() && !set.has_errors() {
+        set.issue(Level::Error, "Nothing to pack. Select an unlocked resource with car or sound files.".into());
     }
     set.issues.sort_by_key(|i| i.level);
     set
@@ -744,7 +899,7 @@ fn vehicle_pack(name: String, units: Vec<Unit>) -> PackPlan {
 
 /// `<name>_audio`: every wavepack, plus the audio data merged per kind. FiveM loads each audio data
 /// file into one of about 175 slots per kind, so merged files keep a big set under the limit.
-fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: Vec<AudioData>, waves: BTreeMap<(String, usize), (String, String, Vec<WaveFile>)>) -> PackPlan {
+fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: Vec<AudioData>, waves: WavePacks) -> PackPlan {
     use garagekit_core::formats::rel;
     let mut p = PackPlan::new(format!("{name}_audio"));
     let stem = folder_name(name);
@@ -759,6 +914,9 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
         let mut single: Vec<&AudioData> = Vec::new();
         for a in &these {
             match fs::read(&a.source).map_err(|e| e.to_string()).and_then(|b| rel::parse(&b).map_err(|e| e.to_string())) {
+                Ok(f) if format!("{}.rel", f.kind) != suffix || f.data.len() < 4 => {
+                    set.issue(Level::Error, format!("{} is invalid for {kind} (expected {suffix} with a data header, found type {} with {} data bytes). Fix the audio file or leave its resource out.", a.source.display(), f.kind, f.data.len()));
+                }
                 Ok(f) => inputs.push((a.source.display().to_string(), f, *a)),
                 Err(e) => {
                     set.issue(Level::Warning, format!("{} was kept as its own audio file because it can't be read ({e}). It still uses one of FiveM's audio slots.", a.source.display()));
@@ -772,7 +930,13 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
             let mut dupes = 0;
             for (g, members) in groups.iter().enumerate() {
                 let part: Vec<_> = members.iter().map(|&i| pairs[i].clone()).collect();
-                let (m, report) = rel::merge(&part).expect("rel::group only forms groups rel::merge accepts");
+                let (m, report) = match rel::merge(&part) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        set.issue(Level::Error, format!("Cannot merge {kind} from {}: {e}", part.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>().join(", ")));
+                        continue;
+                    }
+                };
                 dupes += report.identical_duplicates;
                 let no = if g == 0 { String::new() } else { format!("_{:02}", g + 1) };
                 let logical = format!("audioconfig/{stem}_{short}{no}.dat");
@@ -781,7 +945,14 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
                 // The members' name lists, joined (each is NUL-terminated names).
                 let mut names = Vec::new();
                 for &i in members {
-                    if let Some(bytes) = inputs[i].2.nametable.as_ref().and_then(|n| fs::read(n).ok()) {
+                    if let Some(side) = inputs[i].2.nametable.as_ref() {
+                        let bytes = match fs::read(side) {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                set.issue(Level::Error, format!("Cannot read {}: {e}", side.display()));
+                                continue;
+                            }
+                        };
                         names.extend_from_slice(&bytes);
                         if names.last().is_some_and(|&b| b != 0) {
                             names.push(0);
@@ -806,13 +977,18 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
         } else {
             single.extend(inputs.iter().map(|(_, _, a)| *a));
         }
-        let mut seen_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut seen_files: HashMap<&str, &AudioData> = HashMap::new();
         for a in single {
-            let bytes = fs::read(&a.source).unwrap_or_default();
-            if seen_bytes.get(&a.file_name.to_ascii_lowercase()).is_some_and(|b| *b == bytes) {
+            if let Some(previous) = seen_files.get(a.file_name.as_str())
+                && same_file_contents(&previous.source, &a.source).unwrap_or(false)
+                && match (&previous.nametable, &a.nametable) {
+                    (Some(x), Some(y)) => same_file_contents(x, y).unwrap_or(false),
+                    (None, None) => true,
+                    _ => false,
+                } {
                 continue;
             }
-            seen_bytes.insert(a.file_name.to_ascii_lowercase(), bytes);
+            seen_files.insert(&a.file_name, a);
             // A clashing name goes in a numbered subfolder, keeping the file name the game knows it by.
             let mut dest = format!("audioconfig/{}", a.file_name);
             let mut n = 2;
@@ -829,7 +1005,7 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
         }
     }
     // Wavepacks are found by folder name; two different ones with one name can't both load.
-    let mut kept: BTreeMap<String, (usize, (String, String, Vec<WaveFile>))> = BTreeMap::new();
+    let mut kept: BTreeMap<String, (usize, WavePack)> = BTreeMap::new();
     for ((base, ri), wave) in waves {
         match kept.get(&base) {
             None => {
@@ -837,7 +1013,7 @@ fn audio_pack(set: &mut PackSet, accepted: &HashSet<String>, name: &str, audio: 
             }
             Some((first_res, first)) => {
                 let same = first.2.len() == wave.2.len()
-                    && wave.2.iter().all(|w| first.2.iter().any(|f| f.rest.eq_ignore_ascii_case(&w.rest) && fs::read(&f.source).ok() == fs::read(&w.source).ok()));
+                    && wave.2.iter().all(|w| first.2.iter().any(|f| f.rest.eq_ignore_ascii_case(&w.rest) && same_file_contents(&f.source, &w.source).unwrap_or(false)));
                 if !same {
                     let fixes = vec![
                         PackFix::Accept { key: format!("wavepack {base}"), label: "Keep the first copy".into() },
@@ -871,24 +1047,53 @@ fn safe_relative(s: &str) -> bool {
     !s.is_empty() && !s.contains('\\') && !s.contains(':') && Path::new(s).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn check_output(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => Err(io::Error::new(io::ErrorKind::AlreadyExists, "Output is not an ordinary empty directory")),
-        Ok(_) if fs::read_dir(path)?.next().is_some() => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not empty; refusing to overwrite it", path.display()))),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+/// Rescan the actual staged output, including the manifests, before publishing any folder.
+fn verify_staged(set: &PackSet, stage: &Path) -> io::Result<()> {
+    use crate::conflicts::ConflictKind::*;
+    let ws = Workspace::load(stage);
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    if ws.resources.len() != set.packs.len() || ws.vehicles.len() != set.packs.iter().map(|p| p.cars.len()).sum::<usize>() {
+        return Err(invalid("The staged car or resource count does not match the checked pack.".into()));
     }
+    for r in &ws.resources {
+        if r.inventory_error.is_some() || r.is_escrowed() || r.manifest.as_ref().is_none_or(|m| m.unreadable.is_some()) {
+            return Err(invalid(format!("Cannot verify staged resource {}. Check its manifest and escrow status.", r.name)));
+        }
+        for (i, m) in r.metas.iter().enumerate() {
+            if m.error.is_some() || !active_meta(r, i) {
+                return Err(invalid(format!("Cannot verify staged metadata {}/{}.", r.name, m.rel)));
+            }
+        }
+    }
+    for c in crate::conflicts::scan(&ws) {
+        let duplicate = matches!(c.kind, ModKitId | ModKitName | SirenId | LightId | SpawnName | HandlingName | VariationName);
+        let invalid_id = matches!(c.kind, ModKitRange | SirenRange | LightRange);
+        if (c.level != Level::Info && duplicate) || (c.level == Level::Error && invalid_id) {
+            return Err(invalid(format!("Unresolved conflict in the staged pack for {}. {}", c.key, c.text)));
+        }
+    }
+    Ok(())
 }
 
-/// Write every pack of the set into `parent/<pack name>`, all or nothing. Error issues block
-/// writing; existing nonempty folders are never replaced.
+/// Finish and verify the entire set first. A late publishing error reports every
+/// completed folder. Never recursively delete a directory another program can use.
 pub fn apply(set: &PackSet, parent: &Path) -> io::Result<Vec<PathBuf>> {
+    apply_with(set, parent, |_, _| {})
+}
+
+fn apply_with(set: &PackSet, parent: &Path, mut before_publish: impl FnMut(usize, &Path)) -> io::Result<Vec<PathBuf>> {
     if set.has_errors() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             set.issues.iter().filter(|i| i.level == Level::Error).map(|i| i.text.as_str()).collect::<Vec<_>>().join("\n"),
         ));
+    }
+    if set.packs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nothing to pack"));
+    }
+    // Check every selected resource before creating the first output folder.
+    for input in &set.inputs {
+        input.check()?;
     }
     let mut names = HashSet::new();
     for p in &set.packs {
@@ -897,67 +1102,68 @@ pub fn apply(set: &PackSet, parent: &Path) -> io::Result<Vec<PathBuf>> {
         }
         check_output(&parent.join(&p.name))?;
     }
-    let mut written = Vec::new();
+    let absolute = std::path::absolute(parent)?;
+    let actual = absolute.ancestors().find(|p| p.exists())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Choose an accessible output drive."))?.canonicalize()?;
+    for input in &set.inputs {
+        if actual.starts_with(input.root.canonicalize()?) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Choose an output folder outside the selected resources."));
+        }
+    }
+    fs::create_dir_all(parent)?;
+    crate::storage::check_path(parent)?;
+    let stage = tempfile::Builder::new().prefix(".garagekit-pack-").tempdir_in(parent)?;
+    for p in &set.packs {
+        write_pack(p, &stage.path().join(&p.name))?;
+    }
+    verify_staged(set, stage.path())?;
+    for input in &set.inputs {
+        input.check()?;
+    }
+    for p in &set.packs {
+        check_output(&parent.join(&p.name))?;
+    }
+    let mut written: Vec<PathBuf> = Vec::new();
     for p in &set.packs {
         let out = parent.join(&p.name);
-        if let Err(e) = write_pack(p, &out) {
-            for done in &written {
-                let _ = fs::remove_dir_all(done);
-            }
-            return Err(e);
+        before_publish(written.len(), &out);
+        if let Err(e) = publish_folder(&stage.path().join(&p.name), &out) {
+            let done = written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            let recovery = if done.is_empty() { "No folders were published.".into() } else {
+                format!("The set is incomplete. Keep these completed folders out of your server until you rebuild: {done}.")
+            };
+            return Err(io::Error::new(e.kind(), format!("Could not publish {} ({e}). {recovery}", out.display())));
         }
         written.push(out);
     }
     Ok(written)
 }
 
-/// Write one resource to a temporary sibling and rename it into place when complete.
-fn write_pack(plan: &PackPlan, out_dir: &Path) -> io::Result<()> {
+/// Only write into a newly created, private staging folder.
+fn write_pack(plan: &PackPlan, stage: &Path) -> io::Result<()> {
     let mut paths = HashSet::from(["fxmanifest.lua".to_string()]);
     for dest in plan.metas.keys().chain(plan.binaries.keys()).chain(plan.copies.iter().map(|f| &f.destination)) {
         if !safe_relative(dest) || !paths.insert(dest.to_ascii_lowercase()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Pack destinations must be unique relative paths"));
         }
     }
-    check_output(out_dir)?;
-    let parent = out_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let temp = loop {
-        let temp = parent.join(format!(".garagekit-pack-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        match fs::create_dir(&temp) {
-            Ok(()) => break temp,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let result = (|| {
-        for copy in &plan.copies {
-            let dest = temp.join(&copy.destination);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::copy(&copy.source, dest)?;
-        }
-        for (rel, text) in &plan.metas {
-            let dest = temp.join(rel);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, text)?;
-        }
-        for (rel, bytes) in &plan.binaries {
-            let dest = temp.join(rel);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, bytes)?;
-        }
-        fs::write(temp.join("fxmanifest.lua"), &plan.manifest)?;
-        check_output(out_dir)?;
-        if out_dir.exists() {
-            fs::remove_dir(out_dir)?;
-        }
-        fs::rename(&temp, out_dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&temp);
+    fs::create_dir(stage)?;
+    for copy in &plan.copies {
+        let dest = stage.join(&copy.destination);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::copy(&copy.source, dest)?;
     }
-    result
+    for (rel, text) in &plan.metas {
+        let dest = stage.join(rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, text)?;
+    }
+    for (rel, bytes) in &plan.binaries {
+        let dest = stage.join(rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, bytes)?;
+    }
+    fs::write(stage.join("fxmanifest.lua"), &plan.manifest)
 }
 
 #[cfg(test)]
@@ -969,7 +1175,7 @@ mod tests {
     fn fixture(root: &Path, name: &str, id: u32) {
         let r = root.join(name);
         fs::create_dir_all(r.join("stream/mods")).unwrap();
-        fs::write(r.join("fxmanifest.lua"), "client_script 'labels.lua'\nserver_script 'server.lua'\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'").unwrap();
+        fs::write(r.join("fxmanifest.lua"), "client_script 'labels.lua'\nserver_script 'server.lua'\nfiles { '*.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\ndata_file 'CARCOLS_FILE' 'carcols.meta'\ndata_file 'VEHICLE_VARIATION_FILE' 'carvariations.meta'\ndata_file 'HANDLING_FILE' 'handling.meta'").unwrap();
         fs::write(r.join("vehicles.meta"), format!("<CVehicleModelInfo__InitDataList><residentTxd>vehshare</residentTxd><InitDatas><Item><modelName>{name}</modelName></Item></InitDatas><txdRelationships><Item><parent>vehshare</parent><child>{name}</child></Item></txdRelationships></CVehicleModelInfo__InitDataList>")).unwrap();
         fs::write(r.join("carcols.meta"), format!("<CVehicleModelInfoVarGlobal><Kits><Item><kitName>{name}_kit</kitName><id value=\"{id}\"/><visibleMods><Item><modelName>{name}_livery_1</modelName><type>VMT_LIVERY_MOD</type></Item><Item><modelName>{name}_bumf</modelName><type>VMT_BUMPER_F</type></Item></visibleMods></Item></Kits><Lights><Item><id value=\"{id}\"/></Item></Lights><Sirens><Item><id value=\"{id}\"/></Item></Sirens></CVehicleModelInfoVarGlobal>")).unwrap();
         fs::write(r.join("carvariations.meta"), format!("<CVehicleModelInfoVariation><variationData><Item><modelName>{name}</modelName><kits><Item>{name}_kit</Item></kits></Item></variationData></CVehicleModelInfoVariation>")).unwrap();
@@ -1060,6 +1266,56 @@ mod tests {
                 assert!(metas::read(rel, text.as_bytes()).error.is_none());
             }
         }
+    }
+
+    #[test]
+    fn checked_names_are_safe_for_windows_and_ensure() {
+        for bad in ["", ".", "..", "../escape", "a\\b", "a b", "AUX", "con", "cOm1", "LPT9", "NUL", "pRn", "💡", &"a".repeat(121)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        for good in ["cars_01", "PRN-test", "LPT10", "com", &"b".repeat(120)] {
+            assert!(valid_name(good), "{good}");
+        }
+        let src = tempfile::tempdir().unwrap();
+        fixture(src.path(), "car", 1);
+        let ws = Workspace::load(src.path());
+        assert!(plan(&ws, &[0], "AUX", 1).has_errors());
+        let inside = src.path().join("car/new/inside");
+        assert!(apply(&plan(&ws, &[0], "cars", 1), &inside).is_err());
+        assert!(!src.path().join("car/new").exists(), "validation must precede folder creation");
+    }
+
+    #[test]
+    fn a_late_split_failure_keeps_foreign_files_and_lists_finished_outputs() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fixture(src.path(), "alpha", 1);
+        fixture(src.path(), "bravo", 2);
+        let set = plan(&Workspace::load(src.path()), &[0, 1], "cars", 2);
+        assert_eq!(set.packs.len(), 2);
+        let first = dest.path().join(&set.packs[0].name);
+        let second = dest.path().join(&set.packs[1].name);
+        let error = apply_with(&set, dest.path(), |index, out| {
+            if index == 1 {
+                fs::write(first.join("user.txt"), "keep the first").unwrap();
+                fs::create_dir(out).unwrap();
+                fs::write(out.join("user.txt"), "keep the second").unwrap();
+            }
+        }).unwrap_err().to_string();
+        assert!(error.contains("incomplete") && error.contains(&set.packs[0].name) && error.contains(&set.packs[1].name), "{error}");
+        assert_eq!(fs::read_to_string(first.join("user.txt")).unwrap(), "keep the first");
+        assert_eq!(fs::read_to_string(second.join("user.txt")).unwrap(), "keep the second");
+        assert!(first.join("fxmanifest.lua").is_file());
+        assert!(!second.join("fxmanifest.lua").exists());
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pack_comparison_ignores_xml_formatting_but_respects_spaces_in_data() {
+        let mut seen = HashMap::new();
+        assert_eq!(clash(&mut seen, "x", 2, "<Item><name>A B</name></Item>"), None);
+        assert_eq!(clash(&mut seen, "x", 3, "<Item>\n  <name>A B</name>\n</Item>"), None);
+        assert_eq!(clash(&mut seen, "x", 4, "<Item><name>AB</name></Item>"), Some(2));
     }
 
     #[test]
@@ -1317,12 +1573,47 @@ mod tests {
         // Like Gabz's audio: a key file but nothing encrypted. Still left alone.
         fs::write(t.path().join("beta/.fxap"), b"").unwrap();
         let set = plan(&Workspace::load(t.path()), &[0, 1, 2], "pack", 1);
-        let excluded: Vec<_> = set.issues.iter().filter(|i| i.text.contains("was excluded")).collect();
-        assert_eq!(excluded.len(), 1);
-        assert!(excluded[0].text.starts_with("alpha") && excluded[0].level == Level::Error);
-        assert!(set.issues.iter().any(|i| i.level == Level::Info && i.text.starts_with("beta was kept as it is")));
+        assert_eq!(errors(&set).len(), 2);
+        for name in ["alpha", "beta"] {
+            assert!(set.issues.iter().any(|i| i.level == Level::Error && i.text.starts_with(&format!("{name} is escrowed"))
+                && matches!(i.fixes.as_slice(), [PackFix::LeaveOut { .. }])));
+        }
         assert_eq!(set.packs.len(), 1);
         assert_eq!(set.packs[0].cars, ["gamma"]);
+        let output = tempfile::tempdir().unwrap();
+        assert!(apply(&set, output.path()).is_err());
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_resource_that_becomes_escrowed_or_changes_after_the_check_stops_the_entire_build() {
+        for (path, bytes, reason) in [
+            ("beta/.fxap", "", "escrowed"),
+            ("beta/stream/beta.yft", "FXAP protected", "escrowed"),
+            ("beta/stream/beta.yft", "RSC7 updated after preview", "changed"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            fixture(t.path(), "alpha", 1);
+            fixture(t.path(), "beta", 2);
+            let set = plan(&Workspace::load(t.path()), &[0, 1], "checked", 2);
+            assert!(!set.has_errors(), "{:?}", set.issues);
+            fs::write(t.path().join(path), bytes).unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let err = apply(&set, output.path()).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+            assert_eq!(fs::read(t.path().join(path)).unwrap(), bytes.as_bytes());
+        }
+    }
+
+    #[test]
+    fn empty_selection_never_reports_a_successful_build() {
+        let t = tempfile::tempdir().unwrap();
+        let mut set = plan(&Workspace::load(t.path()), &[], "empty", 1);
+        assert!(set.has_errors());
+        set.issues.clear(); // Even a manually constructed empty plan must be refused by the writer.
+        assert!(apply(&set, t.path()).is_err());
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1331,7 +1622,7 @@ mod tests {
         fixture(t.path(), "alpha", 1);
         fs::write(t.path().join("alpha/layouts.meta"), "<CVehicleMetadataMgr><VehicleLayoutInfos/></CVehicleMetadataMgr>").unwrap();
         fs::write(t.path().join("alpha/effects.meta"), "<Effects/>").unwrap();
-        fs::write(t.path().join("alpha/fxmanifest.lua"), "data_file 'VFXVEHICLEINFO_FILE' 'effects.meta'\ndata_file 'DLC_ITYP_REQUEST' 'stream/props.ytyp'\ndata_file 'AUDIO_GAMEDATA' 'missing_game.dat'").unwrap();
+        fs::write(t.path().join("alpha/fxmanifest.lua"), "files { '*.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\ndata_file 'VEHICLE_LAYOUTS_FILE' 'layouts.meta'\ndata_file 'VFXVEHICLEINFO_FILE' 'effects.meta'\ndata_file 'DLC_ITYP_REQUEST' 'stream/props.ytyp'\ndata_file 'AUDIO_GAMEDATA' 'missing_game.dat'").unwrap();
         fs::write(t.path().join("alpha/stream/props.ytyp"), b"ytyp").unwrap();
         let set = plan(&Workspace::load(t.path()), &[0], "pack", 1);
         let p = &set.packs[0];
@@ -1344,6 +1635,188 @@ mod tests {
             assert!(p.manifest.contains(line), "{line}\n{}", p.manifest);
         }
         assert!(set.issues.iter().any(|i| i.text.contains("missing_game.dat (AUDIO_GAMEDATA) matches no file")));
+    }
+
+    #[test]
+    fn pack_checks_match_range_findings_and_keep_fixes_in_the_copy() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 210626);
+        let vars = t.path().join("alpha/carvariations.meta");
+        let xml = fs::read_to_string(&vars).unwrap().replace("</kits>", "</kits><sirenSettings value=\"210626\"/><lightSettings value=\"210626\"/>");
+        fs::write(&vars, &xml).unwrap();
+        let cols = t.path().join("alpha/carcols.meta");
+        let original = fs::read(&cols).unwrap();
+        let ws = Workspace::load(t.path());
+        let planned = plan(&ws, &[0], "demo", 1);
+        assert_eq!(errors(&planned).len(), 3, "{:?}", planned.issues);
+        let choices = planned.recommended();
+        assert_eq!(choices.len(), 3);
+        assert!(choices.iter().all(|f| matches!(f, PackFix::Rename { old, .. } if old == "210626")));
+        let out = tempfile::tempdir().unwrap();
+        assert!(apply(&planned, out.path()).is_err());
+        let fixed = plan_fixed(&ws, &[0], "demo", 1, &choices);
+        assert!(!fixed.has_errors(), "{:?}", fixed.issues);
+        apply(&fixed, out.path()).unwrap();
+        let written = Workspace::load(out.path());
+        assert!(!crate::conflicts::scan(&written).iter().any(|c| c.level == Level::Error));
+        let data = fs::read_to_string(out.path().join("demo/data/[alpha]/carvariations.meta")).unwrap();
+        assert!(!data.contains("210626"));
+        assert_eq!(fs::read(&cols).unwrap(), original);
+        assert_eq!(fs::read_to_string(&vars).unwrap(), xml);
+    }
+
+    #[test]
+    fn unowned_range_errors_never_invent_a_setting_and_extended_sirens_stay_warnings() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 17);
+        let path = t.path().join("alpha/carvariations.meta");
+        let xml = fs::read_to_string(&path).unwrap();
+        for (value, error, warning) in [(0, false, false), (254, false, false), (255, true, false), (256, false, true), (65534, false, true), (65535, true, false)] {
+            fs::write(&path, xml.replace("</kits>", &format!("</kits><sirenSettings value=\"{value}\"/>"))).unwrap();
+            let set = plan(&Workspace::load(t.path()), &[0], "cars", 1);
+            assert_eq!(set.has_errors(), error, "value {value}, {:?}", set.issues);
+            assert_eq!(set.issues.iter().any(|i| i.level == Level::Warning && i.text.contains("extended siren")), warning);
+            assert!(set.recommended().iter().all(|f| matches!(f, PackFix::LeaveOut { .. })));
+        }
+    }
+
+    #[test]
+    fn colliding_kit_names_rename_references_and_reject_ambiguous_owners() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 7);
+        fixture(t.path(), "beta", 8);
+        let rename = |file: &str, old: &str| {
+            let path = t.path().join(file);
+            fs::write(&path, fs::read_to_string(&path).unwrap().replace(old, "ALPHA_kit")).unwrap();
+        };
+        rename("beta/carcols.meta", "beta_kit");
+        rename("beta/carvariations.meta", "beta_kit");
+        let ws = Workspace::load(t.path());
+        let bad = plan(&ws, &[0, 1], "pack", 2);
+        assert!(bad.has_errors());
+        let choices = bad.recommended();
+        assert!(matches!(choices.as_slice(), [PackFix::Rename { kind: IdKind::KitName, .. }]), "{choices:?}");
+        let fixed = plan_fixed(&ws, &[0, 1], "pack", 2, &choices);
+        let out = tempfile::tempdir().unwrap();
+        apply(&fixed, out.path()).unwrap();
+        let again = Workspace::load(out.path());
+        assert_eq!(again.kit_index.len(), 2);
+        assert!(crate::conflicts::scan(&again).iter().all(|c| !matches!(c.kind, crate::conflicts::ConflictKind::ModKitName | crate::conflicts::ConflictKind::MissingModKit)));
+        assert!(fs::read_to_string(t.path().join("beta/carvariations.meta")).unwrap().contains("ALPHA_kit"));
+        // A third resource without its own definition now refers to the shared name.
+        fixture(t.path(), "third", 9);
+        rename("third/carvariations.meta", "third_kit");
+        let blocked = plan_fixed(&Workspace::load(t.path()), &[0, 1], "pack", 1, &choices);
+        assert!(blocked.has_errors());
+        assert!(blocked.fixed.is_empty());
+        assert!(blocked.recommended().iter().all(|f| matches!(f, PackFix::LeaveOut { .. })));
+    }
+
+    #[test]
+    fn stale_acceptance_cannot_publish_conflicting_spawn_definitions() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 1);
+        fixture(t.path(), "beta", 2);
+        let path = t.path().join("beta/vehicles.meta");
+        fs::write(&path, fs::read_to_string(&path).unwrap().replacen("beta</modelName>", "alpha</modelName><gameName>Other</gameName>", 1)).unwrap();
+        let chosen = PackFix::Accept { key: "spawn name alpha".into(), label: "Old choice".into() };
+        let set = plan_fixed(&Workspace::load(t.path()), &[0, 1], "pack", 1, &[chosen]);
+        assert!(set.has_errors());
+        assert!(set.issues.iter().flat_map(|i| &i.fixes).all(|f| !matches!(f, PackFix::Accept { .. })));
+        let out = tempfile::tempdir().unwrap();
+        assert!(apply(&set, out.path()).is_err());
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_active_metas_and_client_scripts_enter_the_pack() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 1);
+        let r = t.path().join("alpha");
+        fs::copy(r.join("vehicles.meta"), r.join("unused.meta")).unwrap();
+        for spare in [".gk-stage-interrupted", ".gk-old-file", "paint.yft.bak"] {
+            fs::write(r.join("stream").join(spare), b"unrelated").unwrap();
+        }
+        for name in ["spare.lua", "shared.lua", "LABEL.LUA"] {
+            fs::copy(r.join("labels.lua"), r.join(name)).unwrap();
+        }
+        let mixed = "AddTextEntry('CAR', 'Car')\nprint('also client code')\n";
+        fs::write(r.join("labels.lua"), mixed).unwrap();
+        fs::write(r.join("spare.lua"), "AddTextEntry('SPARE', 'Old')\nprint('must stay inactive')").unwrap();
+        let man = r.join("fxmanifest.lua");
+        fs::write(&man, fs::read_to_string(&man).unwrap() + "\nshared_script 'shared.lua'\nclient_script 'shared.lua'\nclient_script 'label.lua'\n").unwrap();
+        let set = plan(&Workspace::load(t.path()), &[0], "pack", 1);
+        assert_eq!(set.packs[0].cars, ["alpha"]);
+        let out = tempfile::tempdir().unwrap();
+        apply(&set, out.path()).unwrap();
+        let written = Workspace::load(out.path());
+        let res = &written.resources[0];
+        assert_eq!(res.metas.len(), 4);
+        assert_eq!(written.vehicles.len(), 1);
+        let scripts: BTreeSet<_> = res.files.iter().filter(|f| f.kind == FileKind::Lua && f.name_lower != "fxmanifest.lua").map(|f| f.name_lower.as_str()).collect();
+        assert_eq!(scripts, BTreeSet::from(["label.lua", "labels.lua"]));
+        assert!(res.files.iter().filter(|f| scripts.contains(f.name_lower.as_str())).all(|f| client_label_candidate(res, &f.rel)));
+        assert_eq!(fs::read_to_string(res.root.join("data/[alpha]/labels.lua")).unwrap(), mixed);
+        assert!(set.issues.iter().any(|i| i.text.contains("alpha/labels.lua stays active")));
+        assert!(set.issues.iter().any(|i| i.text.contains("alpha/spare.lua was left out")));
+        assert!(!res.files.iter().any(|f| crate::storage::is_backup_or_staged(&f.name_lower)));
+    }
+
+    #[test]
+    fn audio_validates_actual_kind_and_header_before_merging() {
+        use garagekit_core::formats::rel;
+        let t = tempfile::tempdir().unwrap();
+        sound_resource(t.path(), "one", 1, 1);
+        sound_resource(t.path(), "two", 2, 2);
+        let file = t.path().join("two/audioconfig/two_game.dat151.rel");
+        let mut audio = rel::parse(&fs::read(&file).unwrap()).unwrap();
+        for kind in [54, 151] {
+            audio.kind = kind;
+            if kind == 151 {
+                audio.data.clear();
+                audio.items.clear();
+                audio.hash_offsets.clear();
+                audio.pack_offsets.clear();
+            }
+            fs::write(&file, rel::write(&audio)).unwrap();
+            let set = plan(&Workspace::load(t.path()), &[0, 1], "pack", 1);
+            assert!(errors(&set).iter().any(|e| e.contains("two_game.dat151.rel") && e.contains("AUDIO_GAMEDATA")), "{:?}", set.issues);
+        }
+    }
+
+    #[test]
+    fn audio_preserves_wildcard_wavepacks_and_normalizes_output_extensions() {
+        let t = tempfile::tempdir().unwrap();
+        sound_resource(t.path(), "v8a", 1, 1);
+        let r = t.path().join("v8a");
+        let man = r.join("fxmanifest.lua");
+        fs::write(&man, fs::read_to_string(&man).unwrap().replace("sfx/dlc_v8a", "sfx/dlc_*").replace("sfx/**/*.awc", "sfx/**/*")).unwrap();
+        fs::write(r.join("sfx/dlc_v8a/readme.txt"), "spare").unwrap();
+        for (a, b) in [("sfx/dlc_v8a/v8a.awc", "sfx/dlc_v8a/V8A.AWC"), ("audioconfig/v8a_game.dat151.rel", "audioconfig/V8A_GAME.DAT151.REL")] {
+            fs::rename(r.join(a), r.join(b)).unwrap();
+        }
+        let set = plan(&Workspace::load(t.path()), &[0], "pack", 1);
+        let a = &set.packs[0];
+        assert!(a.manifest.contains("data_file 'AUDIO_GAMEDATA' 'audioconfig/v8a_game.dat'"));
+        assert!(a.manifest.contains("data_file 'AUDIO_WAVEPACK' 'sfx/dlc_v8a'"));
+        assert!(a.copies.iter().any(|c| c.destination == "sfx/dlc_v8a/v8a.awc"));
+        assert!(!a.copies.iter().any(|c| c.destination.ends_with(".txt")));
+    }
+
+    #[test]
+    fn a_bad_second_manifest_fails_the_entire_staged_set() {
+        let t = tempfile::tempdir().unwrap();
+        fixture(t.path(), "alpha", 1);
+        fixture(t.path(), "beta", 2);
+        let mut set = plan(&Workspace::load(t.path()), &[0, 1], "pack", 2);
+        set.packs[1].manifest.clear();
+        let out = tempfile::tempdir().unwrap();
+        let empty = out.path().join(&set.packs[0].name);
+        fs::create_dir(&empty).unwrap();
+        assert!(apply(&set, out.path()).is_err());
+        assert!(empty.is_dir());
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     }
 
     #[test]

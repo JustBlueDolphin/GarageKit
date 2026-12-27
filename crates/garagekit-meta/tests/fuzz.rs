@@ -370,7 +370,7 @@ fn run_meta(n: usize) {
                     .map(|r| ResFile { rel: r.to_string(), name_lower: r.rsplit('/').next().unwrap().to_string(), size: 1, kind: FileKind::from_name(r), escrowed: false, in_stream: r.starts_with("stream/"), mtime: 0, created: 0 })
                     .collect();
                 let manifest = manifest::parse("fxmanifest.lua", "files { 'data/*.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'data/x.meta'");
-                let res = Resource { name: "r".into(), root: PathBuf::from("r"), category: String::new(), manifest: Some(manifest), files, metas: vec![mf.clone(), mf], total_bytes: 3 };
+                let res = Resource { name: "r".into(), root: PathBuf::from("r"), category: String::new(), manifest: Some(manifest), files, inventory_error: None, metas: vec![mf.clone(), mf], total_bytes: 3 };
                 let ws = Workspace::from_resources(std::path::Path::new("r"), vec![res]);
                 for v in &ws.vehicles {
                     vehicle_issues(&ws, v);
@@ -431,7 +431,7 @@ fn run_manifest(n: usize) {
             }
         }
         // Whatever the manifest says must be safe to match and to report on.
-        let res = Resource { name: "r".into(), root: PathBuf::from("r"), category: String::new(), manifest: Some(m.clone()), files: files.clone(), metas: Vec::new(), total_bytes: 5 };
+        let res = Resource { name: "r".into(), root: PathBuf::from("r"), category: String::new(), manifest: Some(m.clone()), files: files.clone(), inventory_error: None, metas: Vec::new(), total_bytes: 5 };
         guarded(&mut fails, "resource_issues", case, &src, &ops, &input, || resource_issues(&res));
         for pat in m.files.iter().chain(m.data_files.iter().map(|d| &d.path)).take(2000) {
             guarded(&mut fails, "fivem_match", case, &src, &ops, &input, || {

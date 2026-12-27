@@ -26,11 +26,16 @@ The app's icons are Google's Material Symbols font, included in the program thro
 
     Copyright 2022 Google LLC
 
+## Model Context Protocol Rust SDK
+
+The optional GarageKit MCP executable uses the [official Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)
+(`rmcp` and its macros). Its [original license and notices](MCP-SDK-LICENSE.txt) are included with GarageKit.
+
 ## Rust crates
 
 GarageKit is built with crates from crates.io (among them eframe/egui, image, psd, texpresso,
-bcdec_rs, flate2, roxmltree, rayon, rfd, walkdir, regex, serde). Each is used under its own
-licence (MIT, Apache-2.0, or both, as listed in its crates.io page and `Cargo.lock`).
+bcdec_rs, flate2, roxmltree, rayon, rfd, walkdir, regex, serde, serde_json, sha2, tempfile, tokio and uuid).
+Each keeps its own licence. See the package's crates.io page and the version in `Cargo.lock`.
 
 ## Not affiliated
 

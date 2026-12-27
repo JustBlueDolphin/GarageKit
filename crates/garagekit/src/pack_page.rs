@@ -16,6 +16,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub struct PackPage {
     pub(crate) selected: BTreeSet<usize>,
+    /// Hide locked resources and remove them from the selection. Never copy protected files.
+    pub(crate) ignore_escrowed: bool,
     pub(crate) name: String,
     pub(crate) search: String,
     /// How many vehicle packs to split the cars into.
@@ -36,11 +38,30 @@ pub struct PackPage {
     /// Per resource, worked out once per folder: has audio data files; shares its name with another listed resource.
     sounds: Vec<bool>,
     dup_name: Vec<bool>,
+    /// Listed car and sound resources with a key file or at least one protected asset.
+    escrowed: BTreeSet<usize>,
 }
 
 impl Default for PackPage {
     fn default() -> Self {
-        PackPage { selected: BTreeSet::new(), name: "my_car_pack".into(), search: String::new(), split: 1, plan: None, fixes: vec![], checking: None, generation: 0, due: None, plan_bytes: vec![], building: None, result: None, sounds: vec![], dup_name: vec![] }
+        PackPage {
+            selected: BTreeSet::new(),
+            ignore_escrowed: true,
+            name: "my_car_pack".into(),
+            search: String::new(),
+            split: 1,
+            plan: None,
+            fixes: vec![],
+            checking: None,
+            generation: 0,
+            due: None,
+            plan_bytes: vec![],
+            building: None,
+            result: None,
+            sounds: vec![],
+            dup_name: vec![],
+            escrowed: BTreeSet::new(),
+        }
     }
 }
 
@@ -51,14 +72,26 @@ fn pack_bytes(p: &PackPlan) -> u64 {
     copies + p.metas.values().map(|t| t.len() as u64).sum::<u64>() + p.binaries.values().map(|b| b.len() as u64).sum::<u64>()
 }
 
-/// The order to start them in: sounds first, then the cars.
-fn ensure_order(set: &PackSet) -> Vec<&str> {
-    let mut names: Vec<&str> = set.packs.iter().map(|p| p.name.as_str()).collect();
+/// Startup instructions are a receipt for the paths actually published.
+fn ensure_lines(paths: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<_> = paths.iter().filter_map(|d| d.file_name()).map(|n| n.to_string_lossy()).collect();
     names.sort_by_key(|n| !n.ends_with("_audio"));
-    names
+    names.into_iter().map(|n| format!("ensure {n}")).collect()
+}
+
+#[test]
+fn ensure_lines_follow_the_completed_set_and_start_audio_first() {
+    let paths = ["out/real_a", "out/real_b", "out/real_audio"].map(PathBuf::from);
+    assert_eq!(ensure_lines(&paths), ["ensure real_audio", "ensure real_a", "ensure real_b"]);
 }
 
 impl PackPage {
+    /// A rescan invalidates resource indices but keeps the user's pack preference.
+    pub(crate) fn reset_for_folder(&mut self) {
+        if self.building.is_some() { return; }
+        *self = Self { ignore_escrowed: self.ignore_escrowed, ..Self::default() };
+    }
+
     /// Ticks one resource (from a car page's "Add to a pack"); the old check no longer applies.
     pub(crate) fn add_resource(&mut self, res: usize) {
         if self.selected.insert(res) {
@@ -67,7 +100,7 @@ impl PackPage {
     }
 
     fn name_ok(&self) -> bool {
-        !self.name.is_empty() && self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        pack::valid_name(&self.name)
     }
 
     fn ready(&self) -> bool {
@@ -120,6 +153,7 @@ impl PackPage {
 
     /// Writes the checked set into `parent/<pack name>...` on a worker thread.
     pub(crate) fn build_into(&mut self, parent: PathBuf, ctx: &egui::Context) {
+        if self.building.is_some() { return; }
         let Some(set) = self.plan.clone() else { return };
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -131,8 +165,7 @@ impl PackPage {
         self.result = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, data: &Arc<crate::Loaded>, advanced: bool) {
-        let ws: &Workspace = &data.ws;
+    pub(crate) fn poll(&mut self) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
                 Ok((generation, set, bytes)) => {
@@ -155,7 +188,7 @@ impl PackPage {
             let done = match rx.try_recv() {
                 Ok(r) => Some(r),
                 // The writer panicked.
-                Err(TryRecvError::Disconnected) => Some(Err("The build stopped unexpectedly. Nothing in your resources was changed.".into())),
+                Err(TryRecvError::Disconnected) => Some(Err("The build stopped unexpectedly. Check the output folder for incomplete sets before using it. The source resources were left unchanged.".into())),
                 Err(TryRecvError::Empty) => None,
             };
             if done.is_some() {
@@ -163,6 +196,10 @@ impl PackPage {
                 self.building = None;
             }
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, data: &Arc<crate::Loaded>, advanced: bool) {
+        let ws: &Workspace = &data.ws;
         let p = theme::pal();
         let per_res: Vec<usize> = data.res_counts.iter().map(|c| c.0).collect();
         if self.sounds.len() != ws.resources.len() {
@@ -172,12 +209,16 @@ impl PackPage {
                 .map(|r| r.manifest.as_ref().is_some_and(|m| m.data_files.iter().any(|d| d.kind.to_ascii_uppercase().starts_with("AUDIO_"))))
                 .collect();
             let mut count = std::collections::HashMap::new();
-            for (_, r) in ws.resources.iter().enumerate().filter(|(i, _)| per_res[*i] > 0 || self.sounds[*i]) {
+            self.escrowed.clear();
+            for (i, r) in ws.resources.iter().enumerate().filter(|(i, _)| per_res[*i] > 0 || self.sounds[*i]) {
+                if r.is_escrowed() {
+                    self.escrowed.insert(i);
+                }
                 *count.entry(&r.name).or_insert(0) += 1;
             }
             self.dup_name = ws.resources.iter().map(|r| count.get(&r.name).is_some_and(|&n| n > 1)).collect();
         }
-        let (sounds, dup_name) = (&self.sounds, &self.dup_name);
+        let (sounds, dup_name, escrowed) = (&self.sounds, &self.dup_name, &self.escrowed);
         let mut changed = false;
         ui.label(RichText::new("Make tidy packs").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
         ui.label(theme::muted("Merge car resources into a few neat folders, with every engine sound in one shared resource."));
@@ -192,22 +233,44 @@ impl PackPage {
             .show(ui, |ui| {
                 theme::card(ui, |ui| {
                     theme::section(ui, Some(1), "Pick the resources");
-                    ui.label(theme::muted(format!("Tick the car and sound resources to pack. {} Locked ones can't be packed.", icons::LOCKED)));
+                    if ui.add_enabled(self.building.is_none(), egui::Checkbox::new(&mut self.ignore_escrowed, "Ignore escrowed resources"))
+                        .on_hover_text("Skip the whole resource if it contains a .fxap key or a protected file. Keep it running separately.")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if self.ignore_escrowed {
+                        // A filtered-out selection must not survive a change of mode.
+                        let before = self.selected.len();
+                        self.selected.retain(|i| !escrowed.contains(i));
+                        changed |= self.selected.len() != before;
+                    }
+                    if !escrowed.is_empty() {
+                        let n = escrowed.len();
+                        let note = if self.ignore_escrowed {
+                            format!("{} locked resource{} skipped. Keep {} running separately.", crate::thousands(n as u64), if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" })
+                        } else {
+                            "Selecting a locked resource blocks the build.".to_string()
+                        };
+                        ui.label(theme::muted(icons::label(icons::LOCKED, &note)));
+                    }
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(icons::label(icons::SEARCH, "Filter resources")).desired_width(f32::INFINITY));
                     let q = self.search.to_lowercase();
                     // What the list shows, and of that what can be ticked.
                     let shown = |i: usize, r: &garagekit_meta::resource::Resource| {
-                        (per_res[i] > 0 || sounds[i]) && (q.is_empty() || r.name.to_lowercase().contains(&q) || r.category.to_lowercase().contains(&q))
+                        (per_res[i] > 0 || sounds[i])
+                            && !(self.ignore_escrowed && escrowed.contains(&i))
+                            && (q.is_empty() || r.name.to_lowercase().contains(&q) || r.category.to_lowercase().contains(&q))
                     };
                     // One copy per resource name: a folder holding the same pack twice would otherwise merge it twice.
                     let mut names = std::collections::HashSet::new();
-                    let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && !r.is_escrowed() && names.insert(r.name.to_ascii_lowercase())).map(|(i, _)| i).collect();
+                    let tickable: Vec<usize> = ws.resources.iter().enumerate().filter(|(i, r)| shown(*i, r) && names.insert(r.name.to_ascii_lowercase())).map(|(i, _)| i).collect();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(theme::muted(format!("{} selected", crate::thousands(self.selected.len() as u64))));
                         let label = if q.is_empty() { "Select all" } else { "Select all shown" };
                         if ui
                             .add_enabled(!tickable.is_empty(), egui::Button::new(icons::label(icons::SELECT_ALL, label)).small())
-                            .on_hover_text("Ticks every resource in the list that can be packed (not the locked ones), one copy of each name")
+                            .on_hover_text("Select one copy of each resource shown")
                             .clicked()
                         {
                             self.selected.extend(tickable.iter().copied());
@@ -225,7 +288,7 @@ impl PackPage {
                         for &i in &rows[range] {
                             let r = &ws.resources[i];
                             // Bought (escrowed) resources stay as their author shipped them.
-                            let locked = r.is_escrowed();
+                            let locked = escrowed.contains(&i);
                             let mut on = self.selected.contains(&i);
                             let what = match (per_res[i], sounds[i]) {
                                 (0, _) => "sounds".to_string(),
@@ -244,11 +307,11 @@ impl PackPage {
                                 .corner_radius(theme::widget_radius())
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.add_enabled(!locked, egui::Checkbox::new(&mut on, theme::tech(label)))
+                                    ui.add(egui::Checkbox::new(&mut on, theme::tech(label)))
                                 })
                                 .inner;
                             let resp = if locked {
-                                resp.on_disabled_hover_text("Escrow-protected: GarageKit leaves bought resources as their author shipped them. Keep it running on its own; its sounds still count towards the audio limit on the Conflicts page.")
+                                resp.on_hover_text("This resource must run separately. Turn on Ignore escrowed resources to leave it out of the pack.")
                             } else {
                                 resp.on_hover_text(&r.category)
                             };
@@ -292,7 +355,7 @@ impl PackPage {
                         ui.label(theme::muted("by name, like a_to_m and n_to_z"));
                     });
                     if !self.name_ok() {
-                        ui.colored_label(p.bad, "Use only letters, numbers, - and _ (it becomes the folder and the ensure name).");
+                        ui.colored_label(p.bad, "Use 1–120 letters, numbers, - or _. Avoid names like CON or LPT1.");
                     }
                     let ready = self.ready();
                     // The check starts by itself a moment after any change; the button is for the impatient.
@@ -397,7 +460,7 @@ impl PackPage {
 
                 theme::card(ui, |ui| {
                     theme::section(ui, Some(3), "Build");
-                    let has_errors = self.plan.as_ref().is_some_and(|s| s.has_errors());
+                    let has_errors = self.plan.as_ref().is_some_and(|s| s.has_errors() || s.packs.is_empty());
                     let can_build = self.plan.is_some() && !has_errors && self.building.is_none();
                     let why = if has_errors { "Fix the errors above first (\"Fix in the pack\" changes only the packed copy)" } else { "Check the pack first" };
                     if theme::big_accent_button(ui, &icons::label(icons::RUN, "Build pack…"), can_build).on_disabled_hover_text(why).clicked()
@@ -443,11 +506,8 @@ impl PackPage {
                         Some(Ok(paths)) => {
                             let parent = paths.first().and_then(|d| d.parent()).map(|d| d.display().to_string()).unwrap_or_default();
                             ui.colored_label(p.good, icons::label(icons::OK, &format!("Pack written to {parent}")));
-                            ui.label("Add these to server.cfg, and remove the ensure lines of the resources you packed:");
-                            let names: Vec<String> = match &self.plan {
-                                Some(set) => ensure_order(set).iter().map(|n| format!("ensure {n}")).collect(),
-                                None => paths.iter().filter_map(|d| d.file_name()).map(|n| format!("ensure {}", n.to_string_lossy())).collect(),
-                            };
+                            ui.label("Add these lines to server.cfg. Remove only the ensure lines for resources in the pack. Keep escrowed resources running separately.");
+                            let names = ensure_lines(paths);
                             let mut text = names.join("\n");
                             ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_rows(names.len().min(8)).desired_width(f32::INFINITY));
                             ui.horizontal_wrapped(|ui| {

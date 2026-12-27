@@ -1,11 +1,9 @@
 //! Narrow, backed-up vehicle metadata edits. Reload the workspace after a successful edit.
-use crate::{metas, workspace::Workspace, xml};
+use crate::{metas, storage::WriteBatch, workspace::Workspace, xml};
 use serde::Serialize;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 #[derive(Debug, Clone, Serialize)]
 pub struct FixReport {
@@ -18,30 +16,24 @@ pub struct FixReport {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn unique_file(path: &Path, suffix: &str) -> io::Result<(PathBuf, fs::File)> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    for seq in 0..1000 {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{stamp}.{seq}.{suffix}"));
-        let name = PathBuf::from(name);
-        match OpenOptions::new().write(true).create_new(true).open(&name) {
-            Ok(f) => return Ok((name, f)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not reserve a unique backup/temp name",
-    ))
+pub fn repair_batch(root: &Path) -> WriteBatch {
+    WriteBatch::new(&root.join(".garagekit-recovery"))
 }
+
 /// Change exactly one car's audioNameHash. Refuses stale workspaces, repaired/non-UTF8
 /// XML, ambiguous fields, escrow, and linked paths. Backup is the exact original bytes.
 /// Sound must be a plain name/hash token; this does not assert that the sound exists.
 pub fn set_audio_name(ws: &Workspace, car: usize, sound: &str) -> io::Result<FixReport> {
+    let mut batch = repair_batch(&ws.root);
+    let report = prepare_sound(&mut batch, ws, car, sound)?;
+    if report.changed {
+        ws.resources[ws.vehicles[car].entry.res].verify_current()?;
+    }
+    batch.commit()?;
+    Ok(report)
+}
+
+pub fn prepare_sound(batch: &mut WriteBatch, ws: &Workspace, car: usize, sound: &str) -> io::Result<FixReport> {
     if sound.is_empty()
         || sound.len() > 256
         || !sound
@@ -145,13 +137,19 @@ pub fn set_audio_name(ws: &Workspace, car: usize, sound: &str) -> io::Result<Fix
     {
         return Err(invalid("edited metadata failed verification"));
     }
-    let backup = swap_in(&path, &original, &edited)?;
-    Ok(report(Some(backup), true))
+    let backup = batch.add(path.clone(), Some(original), edited.into_bytes(), None)?;
+    Ok(report(backup, true))
 }
 
 /// The file of meta `m` in resource `r` if GarageKit may edit it: clean XML, inside its
 /// resource, no links, not escrowed, and byte-for-byte what was loaded. Returns its path and bytes.
 fn editable_meta(r: &crate::resource::Resource, m: &metas::MetaFile) -> io::Result<(PathBuf, Vec<u8>)> {
+    if let Some(e) = &r.inventory_error {
+        return Err(invalid(&format!("Incomplete resource scan ({e}). Reload before editing.")));
+    }
+    if r.is_escrowed() {
+        return Err(invalid("refusing a locked (escrowed) resource"));
+    }
     if m.error.is_some() || !m.repairs.is_empty() {
         return Err(invalid(
             "refusing unreadable or repaired XML; reload a clean file first",
@@ -175,6 +173,9 @@ fn editable_meta(r: &crate::resource::Resource, m: &metas::MetaFile) -> io::Resu
         return Err(invalid("refusing escrowed metadata"));
     }
     let original = fs::read(&path)?;
+    if fs::metadata(&path)?.permissions().readonly() {
+        return Err(invalid("file is read-only, nothing was changed"));
+    }
     if original.starts_with(b"FXAP") {
         return Err(invalid("refusing escrowed metadata"));
     }
@@ -186,34 +187,6 @@ fn editable_meta(r: &crate::resource::Resource, m: &metas::MetaFile) -> io::Resu
     Ok((path, original))
 }
 
-/// Replaces `path` (which must still hold `original`) with `edited`, after copying the original
-/// to `<file>.<time>.<n>.bak`. Returns the backup.
-fn swap_in(path: &Path, original: &[u8], edited: &str) -> io::Result<PathBuf> {
-    let (backup, mut backup_file) = unique_file(path, "bak")?;
-    backup_file.write_all(&original)?;
-    backup_file.sync_all()?;
-    drop(backup_file);
-    let (temp, mut temp_file) = unique_file(path, "tmp")?;
-    let result = (|| {
-        temp_file.write_all(edited.as_bytes())?;
-        temp_file.set_permissions(fs::metadata(path)?.permissions())?;
-        temp_file.sync_all()?;
-        drop(temp_file);
-        if fs::read(path)? != original {
-            return Err(invalid(
-                "file changed during edit; original backup retained",
-            ));
-        }
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result?;
-    Ok(backup)
-}
-
 /// One livery file to optimize: the file, its resource folder (backups go there, outside
 /// `stream/`) and its path inside the resource.
 #[derive(Debug, Clone)]
@@ -221,6 +194,7 @@ pub struct LiveryFile {
     pub path: PathBuf,
     pub resource_root: PathBuf,
     pub rel: String,
+    stamp: crate::cache::Stamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -236,46 +210,57 @@ pub struct OptimizeReport {
 /// on another thread).
 pub fn livery_files(ws: &Workspace, car: usize) -> Vec<LiveryFile> {
     let Some(v) = ws.vehicles.get(car) else { return vec![] };
-    crate::checks::oversized_liveries(ws, v)
-        .into_iter()
-        .map(|l| LiveryFile { path: l.path, resource_root: ws.resources[l.file.res].root.clone(), rel: ws.file(l.file).rel.clone() })
-        .collect()
+    crate::checks::oversized_liveries(ws, v).into_iter()
+        .filter_map(|l| livery_target(ws, car, l.file).ok()).collect()
 }
 
-/// Shrink each livery so FiveM no longer calls it oversized (`formats::shrink`). The original is
-/// copied to `<resource>/.garagekit-livery/<time>/backups/<path>.bak` first; the new file replaces it
-/// only if it still has the bytes that were read. A file that can't be shrunk is left as it was.
-pub fn optimize_liveries(files: &[LiveryFile]) -> OptimizeReport {
+/// A streamed model may be referenced by more than one car or defined by
+/// multiple resources. A single-car operation cannot choose an owner for it.
+pub fn livery_target(ws: &Workspace, car: usize, file: crate::workspace::FileRef) -> io::Result<LiveryFile> {
+    let vehicle = ws.vehicles.get(car).ok_or_else(|| invalid("unknown vehicle"))?;
+    let r = ws.resources.get(file.res).ok_or_else(|| invalid("unknown livery resource"))?;
+    let f = r.files.get(file.file).ok_or_else(|| invalid("unknown livery file"))?;
+    if r.is_escrowed() || ws.resources[vehicle.res].is_escrowed() {
+        return Err(invalid("the resource is escrowed"));
+    }
+    if r.inventory_error.is_some() || ws.resources[vehicle.res].inventory_error.is_some() {
+        return Err(invalid("the resource scan is incomplete. Reload before editing liveries"));
+    }
+    if !vehicle.mods.iter().any(|m| m.file == Some(file) && m.mod_type.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("VMT_LIVERY_MOD"))) {
+        return Err(invalid("the selected file is not a livery for this car"));
+    }
+    if ws.stream_index.get(&f.name_lower).is_some_and(|all| all.len() != 1) {
+        return Err(invalid(&format!("{} has multiple stream copies. Resolve them before editing.", f.name_lower)));
+    }
+    if let Some((_, other)) = ws.vehicles.iter().enumerate().find(|(i, v)| *i != car &&
+        (v.mods.iter().any(|m| m.file == Some(file) || m.model_name.eq_ignore_ascii_case(f.stem_lower()))
+            || v.model.eq_ignore_ascii_case(f.stem_lower()))) {
+        return Err(invalid(&format!("{} is also used by {}. Split the shared livery before editing.", f.name_lower, other.model)));
+    }
+    Ok(LiveryFile { path: r.path_of(f), resource_root: r.root.clone(), rel: f.rel.clone(), stamp: f.stamp() })
+}
+
+/// Stage one shrink, retaining its backup outside stream/.
+pub fn prepare_livery(batch: &mut WriteBatch, f: &LiveryFile) -> io::Result<(u32, u32, PathBuf)> {
     use garagekit_core::formats::shrink::{FIVEM_LIMIT, shrink_textures};
-    let run = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    crate::storage::check_path(&f.path)?;
+    if f.resource_root.join(&f.rel) != f.path || crate::cache::Stamp::of(&fs::metadata(&f.path)?) != f.stamp {
+        return Err(invalid("the livery changed since the scan. Reload before shrinking it"));
+    }
+    let original = fs::read(&f.path)?;
+    let (shrunk, r) = shrink_textures(&original, FIVEM_LIMIT).map_err(|e| invalid(&e.to_string()))?;
+    let backup = f.resource_root.join(".garagekit-livery").join(batch.directory.file_name().unwrap()).join("backups").join(format!("{}.bak", f.rel));
+    batch.add(f.path.clone(), Some(original), shrunk, Some(backup.clone()))?;
+    Ok((r.old_graphics, r.new_graphics, backup))
+}
+
+/// The standalone optimizer handles each requested file independently.
+/// Desktop reviews use prepare_livery to commit all selected edits together.
+pub fn optimize_liveries(files: &[LiveryFile]) -> OptimizeReport {
     let mut report = OptimizeReport::default();
     for f in files {
-        let result = (|| -> io::Result<(u32, u32, PathBuf)> {
-            let original = fs::read(&f.path)?;
-            let (shrunk, r) = shrink_textures(&original, FIVEM_LIMIT).map_err(|e| invalid(&e.to_string()))?;
-            let backup = f.resource_root.join(".garagekit-livery").join(run.to_string()).join("backups").join(format!("{}.bak", f.rel));
-            fs::create_dir_all(backup.parent().unwrap())?;
-            if backup.exists() {
-                return Err(invalid("a backup with this name already exists"));
-            }
-            fs::write(&backup, &original)?;
-            let (temp, mut temp_file) = unique_file(&f.path, "tmp")?;
-            let written = (|| {
-                temp_file.write_all(&shrunk)?;
-                temp_file.sync_all()?;
-                drop(temp_file);
-                if fs::read(&f.path)? != original {
-                    return Err(invalid("the file changed while it was being optimized; it was left alone"));
-                }
-                fs::rename(&temp, &f.path)
-            })();
-            if written.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            written?;
-            Ok((r.old_graphics, r.new_graphics, backup))
-        })();
-        match result {
+        let mut batch = repair_batch(&f.resource_root);
+        match prepare_livery(&mut batch, f).and_then(|info| batch.commit().map(|()| info)) {
             Ok((old, new, backup)) => {
                 report.optimized.push((f.path.clone(), old, new));
                 report.backups.push(backup);
@@ -301,7 +286,7 @@ pub struct ManifestEdit {
 /// `files { }`. Without a manifest, every readable meta the game loads. Locked (escrowed)
 /// resources and unreadable manifests are left alone, so they give none.
 pub fn unregistered_metas(res: &crate::resource::Resource) -> Vec<usize> {
-    if res.is_escrowed() {
+    if res.inventory_error.is_some() || res.is_escrowed() {
         return vec![];
     }
     match &res.manifest {
@@ -322,6 +307,9 @@ fn lua_string(s: &str) -> String {
 /// empty). Reads the current manifest; writes nothing.
 pub fn manifest_edit(res: &crate::resource::Resource, metas: &[usize]) -> io::Result<ManifestEdit> {
     use crate::checks::fivem_match;
+    if res.inventory_error.is_some() {
+        return Err(invalid("the resource scan is incomplete. Reload before editing the manifest"));
+    }
     if res.is_escrowed() {
         return Err(invalid("refusing a locked (escrowed) resource"));
     }
@@ -393,39 +381,16 @@ pub fn manifest_edit(res: &crate::resource::Resource, metas: &[usize]) -> io::Re
 /// new one replaces it only if the file still holds what was read. A new manifest is never
 /// written over an existing file. Returns the backup.
 pub fn apply_manifest_edit(edit: &ManifestEdit) -> io::Result<Option<PathBuf>> {
-    if fs::symlink_metadata(&edit.path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(invalid("refusing a linked manifest"));
-    }
-    let Some(original) = &edit.original else {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&edit.path)?;
-        f.write_all(edit.added.as_bytes())?;
-        f.sync_all()?;
-        return Ok(None);
-    };
-    if fs::read(&edit.path)? != original.as_bytes() {
-        return Err(invalid("the manifest changed since it was read; reload and try again"));
-    }
-    let (backup, mut backup_file) = unique_file(&edit.path, "bak")?;
-    backup_file.write_all(original.as_bytes())?;
-    backup_file.sync_all()?;
-    drop(backup_file);
-    let (temp, mut temp_file) = unique_file(&edit.path, "tmp")?;
-    let result = (|| {
-        temp_file.write_all(format!("{original}{}", edit.added).as_bytes())?;
-        temp_file.sync_all()?;
-        drop(temp_file);
-        if fs::read(&edit.path)? != original.as_bytes() {
-            return Err(invalid("the manifest changed while it was being edited; it was left alone"));
-        }
-        // shortcut: a save by another program between this read and the rename is lost (as in
-        // set_audio_name); lock the file through the swap if that is ever reported.
-        fs::rename(&temp, &edit.path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result?;
-    Ok(Some(backup))
+    let parent = edit.path.parent().ok_or_else(|| invalid("invalid manifest location"))?;
+    let mut batch = repair_batch(parent);
+    let backup = prepare_manifest(&mut batch, edit)?;
+    batch.commit()?;
+    Ok(backup)
+}
+
+pub fn prepare_manifest(batch: &mut WriteBatch, edit: &ManifestEdit) -> io::Result<Option<PathBuf>> {
+    let contents = format!("{}{}", edit.original.as_deref().unwrap_or_default(), edit.added);
+    batch.add(edit.path.clone(), edit.original.as_ref().map(|s| s.as_bytes().to_vec()), contents.into_bytes(), None)
 }
 
 #[cfg(test)]
@@ -590,26 +555,36 @@ struct Block {
     group: String,
 }
 
-fn locate(ws: &Workspace, kind: IdKind, p: &crate::conflicts::Place) -> Option<Block> {
+fn locate(ws: &Workspace, kind: IdKind, key: &str, p: &crate::conflicts::Place) -> Option<Block> {
     let r = ws.resources.get(p.res)?;
     let meta = r.metas.iter().position(|m| m.rel == p.file)?;
     let m = &r.metas[meta];
     let d = &m.data;
-    let line = p.line?;
-    let (span, name, raw) = match kind {
-        IdKind::Kit | IdKind::KitName => d
-            .kits
-            .iter()
-            .find(|k| k.line == line)
-            .map(|k| (k.span.clone(), k.kit_name.clone(), if kind == IdKind::Kit { k.id_raw.clone() } else { Some(k.kit_name.clone()) }))?,
-        IdKind::HandlingName => d.handling.iter().find(|h| h.line == line).map(|h| (h.span.clone(), h.handling_name.clone(), Some(h.handling_name.clone())))?,
+    let span = p.definition_span.clone()?;
+    // The byte range identifies the element. Also verify its value against the
+    // finding, so mismatched workspace data cannot silently retarget a repair.
+    let (name, raw) = match kind {
+        IdKind::Kit | IdKind::KitName => {
+            let k = d.kits.iter().find(|k| k.span == span)?;
+            let raw = if kind == IdKind::Kit { k.id_raw.as_ref()? } else { &k.kit_name };
+            if !raw.eq_ignore_ascii_case(key) && !(kind == IdKind::Kit && k.id.is_some_and(|id| id.to_string() == key)) {
+                return None;
+            }
+            (k.kit_name.clone(), Some(raw.clone()))
+        }
+        IdKind::HandlingName => {
+            let h = d.handling.iter().find(|h| h.span == span && h.handling_name.eq_ignore_ascii_case(key))?;
+            (h.handling_name.clone(), Some(h.handling_name.clone()))
+        }
         IdKind::Siren | IdKind::Light => {
             let blocks = if kind == IdKind::Siren { &d.sirens } else { &d.lights };
-            blocks.iter().find(|b| b.line == line).map(|b| (b.span.clone(), b.name.clone().unwrap_or_else(|| "unnamed".into()), b.id.map(|i| i.to_string())))?
+            let b = blocks.iter().find(|b| b.span == span && b.id.is_some_and(|id| id.to_string() == key))?;
+            (b.name.clone().unwrap_or_else(|| "unnamed".into()), Some(key.to_string()))
         }
     };
-    // Same-name clashes: identical definitions (copies) move together.
-    let group = if kind.is_name() { m.text.get(span.clone()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ") } else { p.detail.to_ascii_lowercase() };
+    // Group only definitions the scanner actually considers equivalent.
+    // Different sirens can have the same display name, including "unnamed".
+    let group = crate::conflicts::canonical(m.text.get(span.clone())?);
     Some(Block { res: p.res, meta, span, name, raw, group })
 }
 
@@ -753,7 +728,7 @@ pub fn plan_id_changes(ws: &Workspace, conflicts: &[&crate::conflicts::Conflict]
             _ => Default::default(),
         });
         // Range findings also list the cars that use the ID; they follow their block.
-        let blocks: Vec<Option<Block>> = c.places.iter().filter(|p| !p.detail.starts_with("car ")).map(|p| locate(ws, kind, p)).collect();
+        let blocks: Vec<Option<Block>> = c.places.iter().filter(|p| p.definition_span.is_some()).map(|p| locate(ws, kind, &c.key, p)).collect();
         if blocks.is_empty() || blocks.iter().any(Option::is_none) {
             out.push(Err((format!("{} {}", kind.noun(), c.key), "GarageKit couldn't find it in the files again; reload the folder".into())));
             continue;
@@ -790,16 +765,20 @@ pub fn plan_id_changes(ws: &Workspace, conflicts: &[&crate::conflicts::Conflict]
                 }
             }
             // Identical copies of the block in one resource (a pack's carcols files) become one change.
-            let mut merged: std::collections::HashMap<usize, usize> = Default::default();
+            let mut grouped = std::collections::HashSet::new();
             let others: Vec<String> =
                 blocks.iter().filter(|b| b.group != *g).map(|b| if kind.is_name() { ws.resources[b.res].name.clone() } else { format!("{} in {}", b.name, ws.resources[b.res].name) }).collect();
-            for b in mine {
-                if !planned.insert((b.res, b.meta, b.span.start)) {
+            for &b in &mine {
+                if !grouped.insert(b.res) {
+                    continue;
+                }
+                let members: Vec<_> = mine.iter().copied().filter(|block| block.res == b.res).collect();
+                if members.iter().any(|o| planned.contains(&(kind, o.res, o.meta, o.span.start))) {
                     continue;
                 }
                 let r = &ws.resources[b.res];
                 let what = format!("{} {} in {}", kind.noun(), b.name, r.name);
-                let why = if locked(b) {
+                let why = if members.iter().any(|m| locked(m)) {
                     Some("it's locked (escrow), so GarageKit can't change it".to_string())
                 } else if let Some(o) = blocks.iter().find(|o| o.group != b.group && o.res != b.res && ws.resources[o.res].name.eq_ignore_ascii_case(&r.name)) {
                     Some(format!("it's in another copy of {}; FiveM starts only one resource of that name, so stop counting one copy instead (it's in {})", r.name, where_in(ws, o.res)))
@@ -819,20 +798,19 @@ pub fn plan_id_changes(ws: &Workspace, conflicts: &[&crate::conflicts::Conflict]
                     continue;
                 }
                 let (new, raw) = (new.clone().unwrap(), b.raw.clone().unwrap());
-                let m = &r.metas[b.meta];
-                let Some(at) = value_range(&m.text, &b.span, kind.tag(), &raw) else {
-                    out.push(Err((what, "it isn't written in a way GarageKit can change safely".into())));
-                    continue;
-                };
-                if let Some(Ok(prev)) = merged.get(&b.res).and_then(|&k| out.get_mut(k))
-                    && editable_meta(r, m).is_ok()
-                {
-                    prev.preview += &format!("\n{}/{}\n{}", r.name, m.rel, line_change(&m.text, &at, &new));
-                    prev.edits.push((b.meta, at, new));
+                let mut preview = String::new();
+                let mut edits = vec![];
+                for block in &members {
+                    let m = &r.metas[block.meta];
+                    let Some(at) = block.raw.as_ref().and_then(|value| value_range(&m.text, &block.span, kind.tag(), value)) else { break };
+                    if !preview.is_empty() { preview.push('\n'); }
+                    preview += &format!("{}/{}\n{}", r.name, m.rel, line_change(&m.text, &at, &new));
+                    edits.push((block.meta, at, new.clone()));
+                }
+                if edits.len() != members.len() {
+                    out.push(Err((what, "one or more copies cannot be changed safely".into())));
                     continue;
                 }
-                let mut preview = format!("{}/{}\n{}", r.name, m.rel, line_change(&m.text, &at, &new));
-                let mut edits = vec![(b.meta, at, new.clone())];
                 // This resource's cars that point at the old ID or name follow it.
                 // Cars elsewhere that use the old value would silently switch to the block that keeps it.
                 // (Out-of-range values have no keeper: such references are already broken either way.)
@@ -874,7 +852,7 @@ pub fn plan_id_changes(ws: &Workspace, conflicts: &[&crate::conflicts::Conflict]
                     (Some(_), k) if k.is_name() => format!("{} {} a different {} with the same name", others.join(", "), if others.len() == 1 { "has" } else { "have" }, kind.noun()),
                     (Some(_), _) => format!("it shares ID {raw} with {}", others.join(", ")),
                 };
-                merged.insert(b.res, out.len());
+                planned.extend(members.iter().map(|o| (kind, o.res, o.meta, o.span.start)));
                 out.push(Ok(IdChange { kind, res: b.res, name: b.name.clone(), old: raw, new, reason, preview, edits }));
             }
         }
@@ -888,6 +866,11 @@ pub(crate) fn refs_to<'a>(kind: IdKind, vm: &'a metas::MetaFile, raw: &str) -> V
     match kind {
         IdKind::Kit => {}
         IdKind::Siren | IdKind::Light => {
+            // A zero sirenSettings value means "no siren". It never points at
+            // a reserved ID 0 definition, including when renaming in a pack.
+            if kind == IdKind::Siren && raw == "0" {
+                return found;
+            }
             let tag = if kind == IdKind::Siren { "sirenSettings" } else { "lightSettings" };
             for v in &vm.data.variations {
                 let id = if kind == IdKind::Siren { v.siren_settings } else { v.light_settings };
@@ -905,8 +888,11 @@ pub(crate) fn refs_to<'a>(kind: IdKind, vm: &'a metas::MetaFile, raw: &str) -> V
         }
         IdKind::KitName => {
             for v in &vm.data.variations {
-                if let Some(k) = v.kits.iter().find(|k| k.eq_ignore_ascii_case(raw)) {
-                    found.push((kit_item_range(&vm.text, &v.span, k), v.model_name.as_str()));
+                let mut matching = v.kits.iter().filter(|k| k.eq_ignore_ascii_case(raw));
+                if let Some(k) = matching.next() {
+                    // Never leave a second reference silently pointing at the old kit.
+                    let at = if matching.next().is_none() { kit_item_range(&vm.text, &v.span, k) } else { None };
+                    found.push((at, v.model_name.as_str()));
                 }
             }
         }
@@ -923,7 +909,18 @@ pub fn where_in(ws: &Workspace, res: usize) -> String {
 /// Writes `changes` all together, or nothing: every file is checked and edited in memory first,
 /// and only if all of them pass are they written, each backed up next to it. Returns the backups.
 pub fn apply_id_changes(ws: &Workspace, changes: &[IdChange]) -> io::Result<Vec<PathBuf>> {
-    let mut files: std::collections::BTreeMap<(usize, usize), Vec<(std::ops::Range<usize>, &str)>> = Default::default();
+    let mut batch = repair_batch(&ws.root);
+    let backups = prepare_id_changes(&mut batch, ws, changes)?;
+    for ri in changes.iter().map(|c| c.res).collect::<std::collections::BTreeSet<_>>() {
+        ws.resources.get(ri).ok_or_else(|| invalid("resource index is out of range"))?.verify_current()?;
+    }
+    batch.commit()?;
+    Ok(backups)
+}
+
+pub fn prepare_id_changes(batch: &mut WriteBatch, ws: &Workspace, changes: &[IdChange]) -> io::Result<Vec<PathBuf>> {
+    type Edits<'a> = Vec<(std::ops::Range<usize>, &'a str)>;
+    let mut files = std::collections::BTreeMap::<(usize, usize), Edits<'_>>::new();
     for c in changes {
         for (meta, range, new) in &c.edits {
             files.entry((c.res, *meta)).or_default().push((range.clone(), new.as_str()));
@@ -955,25 +952,11 @@ pub fn apply_id_changes(ws: &Workspace, changes: &[IdChange]) -> io::Result<Vec<
         if a.error.is_some() || !a.repairs.is_empty() || !same {
             return Err(invalid(&format!("{}/{} didn't read back the same after the edit", r.name, m.rel)));
         }
-        ready.push((path, original, edited));
-    }
-    let mut done: Vec<(&PathBuf, PathBuf)> = vec![];
-    for (path, original, edited) in &ready {
-        match swap_in(path, original, edited) {
-            Ok(backup) => done.push((path, backup)),
-            Err(e) => {
-                // Put back the files already written, so the change stays all or nothing.
-                let stuck: Vec<String> = done.iter().filter(|(p, b)| fs::copy(b, p).is_err()).map(|(p, _)| p.display().to_string()).collect();
-                let what = if stuck.is_empty() {
-                    "nothing was changed".to_string()
-                } else {
-                    format!("these files were changed and couldn't be put back (each has a .bak backup next to it): {}", stuck.join(", "))
-                };
-                return Err(io::Error::new(e.kind(), format!("{e}; {what}")));
-            }
+        if let Some(backup) = batch.add(path, Some(original), edited.into_bytes(), None)? {
+            ready.push(backup);
         }
     }
-    Ok(done.into_iter().map(|(_, b)| b).collect())
+    Ok(ready)
 }
 
 /// A resource GarageKit can stop counting because it is a copy of another one. Nothing on disk changes.
@@ -983,8 +966,10 @@ pub struct CopySkip {
     pub of: usize,
     /// Same folder name: FiveM starts only one resource of a name, so the copy never runs beside it.
     pub same_name: bool,
-    /// Same name and the same stream files: whichever copy runs, it's the same car data.
+    /// Both resources have the same name, complete file list and file contents.
     pub identical: bool,
+    /// First mismatch or read failure, populated only for reviewed same-name folders.
+    pub difference: Option<String>,
     /// Stream files it has, all also in `of` (or, for a same-name copy, its stream file count).
     pub files: usize,
 }
@@ -992,6 +977,38 @@ pub struct CopySkip {
 /// Copies among clashing pairs of resources: of two with the same name, the one deeper in the
 /// folder (FiveM starts only one per name); else one whose every stream file is also in the other.
 pub fn copy_skips(ws: &Workspace, pairs: impl IntoIterator<Item = (usize, usize)>) -> Vec<CopySkip> {
+    let mut candidates = copy_candidates(ws, pairs);
+    for c in candidates.iter_mut().filter(|c| c.same_name) {
+        let (a, b) = (&ws.resources[c.res], &ws.resources[c.of]);
+        if let Some(e) = a.inventory_error.as_ref().or(b.inventory_error.as_ref()) {
+            c.difference = Some(format!("Incomplete scan ({e})."));
+            continue;
+        }
+        // Compare the inventory before opening large models. A name match
+        // alone says nothing about which version the server starts.
+        if let Some(f) = a.files.iter().zip(&b.files).find(|(x, y)| x.rel != y.rel)
+            .map(|(x, _)| x).or_else(|| a.files.get(b.files.len())).or_else(|| b.files.get(a.files.len()))
+        {
+            c.difference = Some(format!("The file lists differ at {}.", f.rel));
+            continue;
+        }
+        c.difference = a.files.iter().zip(&b.files).find_map(|(x, y)| {
+            if x.size != y.size {
+                return Some(format!("{} differs in size.", x.rel));
+            }
+            match crate::storage::same_file_contents(&a.path_of(x), &b.path_of(y)) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("{} differs in content.", x.rel)),
+                Err(_) => Some(format!("Unable to compare {}.", x.rel)),
+            }
+        });
+        c.identical = !a.files.is_empty() && c.difference.is_none();
+    }
+    candidates
+}
+
+/// Cheap inventory-only candidates. Equality remains unconfirmed until copy_skips.
+pub fn copy_candidates(ws: &Workspace, pairs: impl IntoIterator<Item = (usize, usize)>) -> Vec<CopySkip> {
     use std::collections::HashSet;
     let depth = |r: usize| ws.resources[r].root.strip_prefix(&ws.root).map_or(usize::MAX, |p| p.components().count());
     let streams = |r: usize| -> HashSet<&str> { ws.resources[r].files.iter().filter(|f| f.in_stream && f.kind.is_streamed()).map(|f| f.name_lower.as_str()).collect() };
@@ -1020,8 +1037,7 @@ pub fn copy_skips(ws: &Workspace, pairs: impl IntoIterator<Item = (usize, usize)
         if let Some((res, of, same_name)) = pick
             && !out.iter().any(|c| c.res == res || (c.res == of && c.of == res))
         {
-            let identical = same_name && !streams(res).is_empty() && streams(res) == streams(of);
-            out.push(CopySkip { res, of, same_name, identical, files: streams(res).len() });
+            out.push(CopySkip { res, of, same_name, identical: false, difference: None, files: streams(res).len() });
         }
     }
     out
@@ -1146,7 +1162,18 @@ mod id_tests {
         let at = |p: &str| ws.resources.iter().position(|r| r.root.ends_with(p)).unwrap();
         let (packs, deep, one, other) = (at("packs/cars"), at("ref/old/cars"), at("one_car"), at("other"));
         let skips = copy_skips(&ws, [(packs, deep), (one, packs), (other, packs)]);
-        assert_eq!(skips, [CopySkip { res: deep, of: packs, same_name: true, identical: true, files: 2 }, CopySkip { res: one, of: packs, same_name: false, identical: false, files: 1 }]);
+        let compare = || copy_skips(&Workspace::load(dir.path()), [(packs, deep)]).remove(0);
+        fs::write(dir.path().join("ref/old/cars/stream/a.yft"), b"RSC8").unwrap();
+        let compared = compare();
+        assert!(!compared.identical, "same names and sizes do not prove equal contents");
+        assert!(compared.difference.unwrap().contains("stream/a.yft"));
+        fs::write(dir.path().join("ref/old/cars/stream/a.yft"), b"RSC7").unwrap();
+        fs::write(dir.path().join("ref/old/cars/fxmanifest.lua"), "-- different").unwrap();
+        assert!(!compare().identical, "manifests also matter");
+        assert!(compare().difference.unwrap().contains("fxmanifest.lua"));
+        fs::write(dir.path().join("ref/old/cars/zz.txt"), "extra").unwrap();
+        assert!(compare().difference.unwrap().contains("zz.txt"));
+        assert_eq!(skips, [CopySkip { res: deep, of: packs, same_name: true, identical: true, difference: None, files: 2 }, CopySkip { res: one, of: packs, same_name: false, identical: false, difference: None, files: 1 }]);
     }
 
     #[test]
@@ -1168,6 +1195,14 @@ mod id_tests {
         let plan: Vec<IdChange> = plan_id_changes(&ws, &fixable).into_iter().map(|c| c.unwrap()).collect();
         assert_eq!(plan.len(), 1, "one change for both copies: {plan:#?}");
         assert_eq!(plan[0].edits.len(), 4, "two settings and two cars");
+        let path = r.join("two/carcols.meta");
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let skipped = plan_id_changes(&ws, &fixable);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(skipped.iter().all(Result::is_err), "no partial change may be offered: {skipped:#?}");
         apply_id_changes(&ws, &plan).unwrap();
         for car in ["one", "two"] {
             let new = &plan[0].new;
@@ -1198,6 +1233,22 @@ mod id_tests {
     fn siren_plan(ws: &Workspace) -> Vec<Result<IdChange, (String, String)>> {
         let conflicts = scan(ws);
         plan_id_changes(ws, &conflicts.iter().filter(|c| id_fix_kind(c) == Some(IdKind::Siren)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn sirens_with_one_display_name_but_different_settings_are_separate_definitions() {
+        let dir = siren_clash(false);
+        for (res, speed) in [("a_first", 10), ("b_second", 20)] {
+            let path = dir.path().join(res).join("carcols.meta");
+            let original = fs::read_to_string(&path).unwrap();
+            fs::write(path, original.replace(&format!("<name>{res}</name>"), &format!("<name>same</name><timeMultiplier value=\"{speed}\"/>"))).unwrap();
+        }
+        let ws = Workspace::load(dir.path());
+        let plan: Vec<_> = siren_plan(&ws).into_iter().map(Result::unwrap).collect();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].edits.len(), 2, "only its own car and settings change");
+        apply_id_changes(&ws, &plan).unwrap();
+        assert!(siren_plan(&Workspace::load(dir.path())).is_empty());
     }
 
     #[test]

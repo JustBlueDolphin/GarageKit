@@ -1,0 +1,19 @@
+[package]
+name = "garagekit-mcp"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/JustBlueDolphin/GarageKit"
+publish = false
+
+[dependencies]
+garagekit-meta = { path = "../garagekit-meta" }
+rfd = "0.18.0"
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

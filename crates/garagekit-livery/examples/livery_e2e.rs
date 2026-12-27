@@ -27,7 +27,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("GARAGEKIT_TEST_LIVERY_CAR").expect("usage: <car resource with YFT liveries> (or set GARAGEKIT_TEST_LIVERY_CAR)"))
+            PathBuf::from(std::env::var("GARAGEKIT_TEST_LIVERY_CAR").expect(
+                "usage: <car resource with YFT liveries> (or set GARAGEKIT_TEST_LIVERY_CAR)",
+            ))
         });
     let tmp = tempfile::tempdir()?;
     let input = tmp.path().join("input");
@@ -79,7 +81,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     for mode in [false, true] {
         let output = tmp.path().join("export");
-        let job = Job {
+        let mut job = Job {
             workspace: &ws,
             car: car.clone(),
             template_livery: template,
@@ -109,6 +111,36 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             },
             save_dds: true,
         };
+        if !mode {
+            // Empty destinations are valid. The export must never touch the source.
+            fs::create_dir(&output)?;
+            if let Some(label) = &car.liveries[template].label {
+                job.items[1].label = Some(label.clone());
+                assert!(
+                    !check(&job).is_ok(),
+                    "a replacement must not reuse a registered shop key"
+                );
+                job.items[1].label = None;
+            }
+            let mut shared = Workspace::load(&input);
+            let mut other = shared.vehicles[car.car_index].clone();
+            other.model = "second_vehicle".to_owned();
+            shared.vehicles.push(other);
+            let shared_job = Job {
+                workspace: &shared,
+                car: car.clone(),
+                template_livery: template,
+                template_texture: texture.clone(),
+                items: job.items.clone(),
+                output: Output::IntoResource,
+                save_dds: false,
+            };
+            assert!(
+                !check(&shared_job).is_ok(),
+                "shared stream files cannot be replaced"
+            );
+            println!("Verified an empty destination, shared file rejection and label ownership");
+        }
         let validation = check(&job);
         assert!(validation.is_ok(), "{validation:?}");
         let report = make(&job, &mut |p, s| println!("{:.0}% {s}", p * 100.))?;
@@ -162,6 +194,24 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         assert!(new_issues.is_empty(), "New car issues: {new_issues:?}");
         if mode {
             assert!(report.backups.len() >= 2);
+            let receipt = report
+                .instructions_path
+                .parent()
+                .unwrap()
+                .join("RESTORE.txt");
+            let guide = fs::read_to_string(receipt)?;
+            assert!(guide.contains("Completed."));
+            let mut removed = 0;
+            for p in report.written.iter().filter(|p| {
+                p.starts_with(&input) && !p.starts_with(report.instructions_path.parent().unwrap())
+            }) {
+                if !originals.iter().any(|(path, _)| path == p) {
+                    assert!(guide.contains(&format!("REMOVE new file {}", p.display())));
+                    fs::remove_file(p)?;
+                    removed += 1;
+                }
+            }
+            assert_eq!(removed, 1);
             for b in &report.backups {
                 assert!(b.exists());
                 let rel =
@@ -177,7 +227,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     bytes,
                     "Backup must preserve the original bytes"
                 );
+                assert!(guide.contains(&format!("RESTORE {}", original.display())));
+                assert!(guide.contains(&format!("FROM {}", b.display())));
+                fs::copy(b, &original)?;
             }
+            let restored = Workspace::load(&input);
+            assert_eq!(
+                restored
+                    .resources
+                    .iter()
+                    .map(|r| r.files.len())
+                    .sum::<usize>(),
+                originals.len()
+            );
+            for (p, bytes) in &originals {
+                assert_eq!(&fs::read(p)?, bytes, "Undo did not restore {}", p.display());
+            }
+            println!("Verified complete undo including newly added models");
         } else {
             assert!(
                 !check(&job).is_ok(),
@@ -195,6 +261,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             report.backups.len()
         );
     }
-    println!("PASS: both output modes; D: was read only.");
+    println!("PASS - verified both output modes on a disposable copy.");
     Ok(())
 }

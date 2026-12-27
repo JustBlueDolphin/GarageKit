@@ -10,3 +10,4 @@ pub mod xml;
 pub mod conflicts;
 pub mod sounds;
 pub mod fixes;
+pub mod storage;

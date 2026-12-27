@@ -89,6 +89,10 @@ pub struct Resource {
     pub category: String,
     pub manifest: Option<Manifest>,
     pub files: Vec<ResFile>,
+    /// A failed directory, timestamp or file-header read makes this inventory
+    /// useful for inspection, but insufficient to authorize a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_error: Option<String>,
     pub metas: Vec<MetaFile>,
     pub total_bytes: u64,
 }
@@ -106,10 +110,27 @@ impl Resource {
     pub fn path_of(&self, f: &ResFile) -> PathBuf {
         self.root.join(&f.rel)
     }
+
+    /// Recheck an unlocked resource on the writer thread before using scanned
+    /// ownership, manifest or stream information to modify or export it.
+    pub fn verify_current(&self) -> std::io::Result<()> {
+        crate::storage::check_path(&self.root)?;
+        if let Some(e) = &self.inventory_error {
+            return Err(std::io::Error::other(format!("Incomplete scan of {} ({e}). Reload the folder.", self.name)));
+        }
+        let files = checked_inventory(&self.root)?;
+        if self.is_escrowed() || files.iter().any(|f| f.escrowed || f.kind == FileKind::Fxap) {
+            return Err(std::io::Error::other(format!("{} is escrowed. Leave it unchanged.", self.name)));
+        }
+        if !self.root.is_dir() || files.len() != self.files.len() || files.iter().zip(&self.files).any(|(a, b)| a.rel != b.rel || a.stamp() != b.stamp()) {
+            return Err(std::io::Error::other(format!("{} changed since the scan. Reload and review it again.", self.name)));
+        }
+        Ok(())
+    }
 }
 
 const MANIFESTS: [&str; 2] = ["fxmanifest.lua", "__resource.lua"];
-const SKIP_DIRS: [&str; 5] = [".git", "node_modules", "target", "__MACOSX", ".vs"];
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "__MACOSX", ".vs", ".garagekit-livery", ".garagekit-recovery"];
 
 /// A real file or folder at `p`, not a symlink or junction to somewhere else: a resource must not
 /// be able to pull in (or even probe) things outside its own tree.
@@ -168,13 +189,11 @@ pub fn rel_path(base: &Path, p: &Path) -> String {
     p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-fn read_head(path: &Path) -> [u8; 4] {
+fn read_head(path: &Path) -> std::io::Result<[u8; 4]> {
     use std::io::Read;
     let mut buf = [0u8; 4];
-    if let Ok(mut f) = fs::File::open(path) {
-        let _ = f.read(&mut buf);
-    }
-    buf
+    fs::File::open(path)?.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// Inventory one resource: every file, the manifest, and every vehicle meta parsed.
@@ -199,10 +218,45 @@ pub fn load_resource_cached(scan_root: &Path, root: &Path, cache: Option<&ScanCa
         })
     });
 
+    let (files, inventory_error) = inventory(root, cache);
+    let total_bytes = files.iter().map(|f| f.size).sum();
+    let metas = files
+        .par_iter()
+        .filter(|f| f.kind == FileKind::Meta && !f.escrowed && !f.in_stream && f.size < 64 * 1024 * 1024)
+        .filter_map(|f| {
+            let m = match fs::read(root.join(&f.rel)) {
+                Ok(raw) => metas::read(&f.rel, &raw),
+                Err(e) => metas::unreadable(&f.rel, &e.to_string()),
+            };
+            // .xml files that aren't vehicle metas (configs etc.) are noise.
+            (m.kind != metas::MetaKind::Other || f.name_lower.ends_with(".meta")).then_some(m)
+        })
+        .collect();
+
+    Resource { name, root: root.to_path_buf(), category, manifest, files, inventory_error, metas, total_bytes }
+}
+
+/// A writer must have freshly verified the inventory and every escrow marker.
+pub(crate) fn checked_inventory(root: &Path) -> std::io::Result<Vec<ResFile>> {
+    let (files, error) = inventory(root, None);
+    if let Some(e) = error {
+        return Err(std::io::Error::other(format!("Cannot verify every file in {} ({e}). Close other apps and reload.", root.display())));
+    }
+    Ok(files)
+}
+
+fn inventory(root: &Path, cache: Option<&ScanCache>) -> (Vec<ResFile>, Option<String>) {
     let mut found = Vec::new();
+    let error = std::sync::OnceLock::new();
     let mut walker = WalkDir::new(root).follow_links(false).into_iter();
     while let Some(entry) = walker.next() {
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                error.get_or_init(|| e.to_string());
+                continue;
+            }
+        };
         if entry.file_type().is_dir() {
             // Skip tool folders, but never inside stream/: FiveM streams whatever is there, at any depth.
             if entry.depth() > 0
@@ -220,7 +274,10 @@ pub fn load_resource_cached(scan_root: &Path, root: &Path, cache: Option<&ScanCa
         let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let kind = FileKind::from_name(&name_lower);
         // Free on Windows: the directory listing already carries size and times.
-        let stamp = entry.metadata().map(|m| Stamp::of(&m)).unwrap_or_default();
+        let stamp = entry.metadata().map(|m| Stamp::of(&m)).unwrap_or_else(|e| {
+            error.get_or_init(|| format!("{rel}: {e}"));
+            Stamp::default()
+        });
         let size = stamp.size;
         // FiveM streams everything under the resource's own root stream/ folder, at any depth.
         let in_stream = rel.to_ascii_lowercase().starts_with("stream/");
@@ -230,26 +287,20 @@ pub fn load_resource_cached(scan_root: &Path, root: &Path, cache: Option<&ScanCa
     // Opening every file for its first bytes is most of a scan's time; use every core.
     found.par_iter_mut().for_each(|(f, path)| {
         let cached = cache.and_then(|c| c.get(path, f.stamp())).map(|e| e.escrowed);
-        f.escrowed = cached.unwrap_or_else(|| f.kind != FileKind::Fxap && f.size >= 4 && &read_head(path) == b"FXAP");
+        f.escrowed = cached.unwrap_or_else(|| {
+            if f.kind == FileKind::Fxap || f.size < 4 { return false; }
+            match read_head(path) {
+                Ok(head) => &head == b"FXAP",
+                Err(e) => {
+                    error.get_or_init(|| format!("{}: {e}", f.rel));
+                    false
+                }
+            }
+        });
     });
     let mut files: Vec<ResFile> = found.into_iter().map(|(f, _)| f).collect();
     files.sort_by_cached_key(|f| f.rel.to_ascii_lowercase());
-    let total_bytes = files.iter().map(|f| f.size).sum();
-
-    let metas = files
-        .par_iter()
-        .filter(|f| f.kind == FileKind::Meta && !f.escrowed && !f.in_stream && f.size < 64 * 1024 * 1024)
-        .filter_map(|f| {
-            let m = match fs::read(root.join(&f.rel)) {
-                Ok(raw) => metas::read(&f.rel, &raw),
-                Err(e) => metas::unreadable(&f.rel, &e.to_string()),
-            };
-            // .xml files that aren't vehicle metas (configs etc.) are noise.
-            (m.kind != metas::MetaKind::Other || f.name_lower.ends_with(".meta")).then_some(m)
-        })
-        .collect();
-
-    Resource { name, root: root.to_path_buf(), category, manifest, files, metas, total_bytes }
+    (files, error.into_inner())
 }
 
 pub fn load_all(scan_root: &Path) -> Vec<Resource> {
@@ -259,7 +310,7 @@ pub fn load_all(scan_root: &Path) -> Vec<Resource> {
 pub fn load_all_cached(scan_root: &Path, cache: Option<&ScanCache>) -> Vec<Resource> {
     let roots = find_resource_roots(scan_root);
     let mut res: Vec<Resource> = roots.par_iter().map(|r| load_resource_cached(scan_root, r, cache)).collect();
-    res.sort_by(|a, b| (a.category.to_ascii_lowercase(), a.name.to_ascii_lowercase()).cmp(&(b.category.to_ascii_lowercase(), b.name.to_ascii_lowercase())));
+    res.sort_by_cached_key(|r| (r.category.to_ascii_lowercase(), r.name.to_ascii_lowercase()));
     res
 }
 

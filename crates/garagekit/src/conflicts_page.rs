@@ -101,9 +101,6 @@ pub struct ConflictsPage {
     selected: Option<usize>,
     /// Clashes the user asked to fix (indices into the conflicts), for the app to open a review.
     pub fix: Option<Vec<usize>>,
-    /// Clashes with at least one change GarageKit can make, worked out once per scan (it reads
-    /// files), keyed by the scan's conflict list.
-    fixable: Option<((usize, usize), Vec<usize>)>,
     /// Resource folders GarageKit doesn't count (set by the app), and one to count again.
     pub skipped: Vec<std::path::PathBuf>,
     pub unskip: Option<std::path::PathBuf>,
@@ -111,27 +108,28 @@ pub struct ConflictsPage {
     pub open_packs: bool,
 }
 
+pub(crate) fn fixable_indices(ws: &Workspace, conflicts: &[Conflict]) -> Vec<usize> {
+    use garagekit_meta::fixes::{clash_pairs, copy_candidates, id_fix_kind, plan_id_changes};
+    use rayon::prelude::*;
+    conflicts.par_iter().enumerate().filter_map(|(i, c)| {
+        let can = (c.level != Level::Info && !copy_candidates(ws, clash_pairs(c)).is_empty())
+            || (id_fix_kind(c).is_some() && plan_id_changes(ws, &[c]).iter().any(Result::is_ok));
+        can.then_some(i)
+    }).collect()
+}
+
 impl ConflictsPage {
     /// Returns the index into `ws.vehicles` of a car clicked in a finding's sources.
-    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], advanced: bool) -> Option<usize> {
+    pub fn show(&mut self, ui: &mut Ui, ws: &Workspace, conflicts: &[Conflict], fixable: &[usize], advanced: bool) -> Option<usize> {
         let mut open_car = None;
         let p = theme::pal();
-        let key = (conflicts.as_ptr() as usize, conflicts.len());
-        if self.fixable.as_ref().is_none_or(|(k, _)| *k != key) {
-            use garagekit_meta::fixes::{clash_pairs, copy_skips, id_fix_kind, plan_id_changes};
-            let can = |c: &Conflict| {
-                (id_fix_kind(c).is_some() && plan_id_changes(ws, &[c]).iter().any(Result::is_ok)) || (c.level != Level::Info && !copy_skips(ws, clash_pairs(c)).is_empty())
-            };
-            self.fixable = Some((key, (0..conflicts.len()).filter(|&i| can(&conflicts[i])).collect()));
-        }
-        let fixable = self.fixable.as_ref().map(|(_, f)| f.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Conflicts between your resources").font(theme::semibold(if ui.available_width() > 700.0 { 26.0 } else { 22.0 })).color(p.text));
             if !fixable.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = crate::icons::label(crate::icons::FIX, &format!("Fix {} clash{}…", crate::thousands(fixable.len() as u64), if fixable.len() == 1 { "" } else { "es" }));
                     if theme::accent_button(ui, &label).on_hover_text("New IDs or names for clashing kits, sirens, lights and handlings, and copies GarageKit can stop counting. You see every change and pick which to make.").clicked() {
-                        self.fix = Some(fixable.clone());
+                        self.fix = Some(fixable.to_vec());
                     }
                 });
             }
@@ -185,7 +183,7 @@ impl ConflictsPage {
                                 for &i in indices {
                                     let c = &conflicts[i];
                                     if let Some(n) = c.key.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
-                                        let limit = garagekit_meta::conflicts::AUDIO_FILE_LIMIT as usize;
+                                        let limit = garagekit_meta::conflicts::AUDIO_FILE_LIMIT;
                                         ui.label(format!("{} of about {} add-on sound files", crate::thousands(n as u64), crate::thousands(limit as u64)));
                                         let color = crate::level_style(c.level).1;
                                         theme::stacked_bar(ui, ui.available_width(), &[(n.min(limit) as f32, color), (limit.saturating_sub(n) as f32, theme::pal().input_hover)]);
@@ -212,7 +210,7 @@ impl ConflictsPage {
                                 let c = &conflicts[i];
                                 ui.separator();
                                 ui.horizontal(|ui| {
-                                    let fix = fixable.contains(&i);
+                                    let fix = fixable.binary_search(&i).is_ok();
                                     let w = (ui.available_width() - if fix { 110.0 } else { 0.0 }).max(160.0);
                                     ui.add_sized([w, 0.0], egui::Label::new(RichText::new(&c.text).strong()).wrap());
                                     if fix && ui.button(crate::icons::label(crate::icons::FIX, "Fix…")).on_hover_text("Shows what would change; nothing is written until you say yes").clicked() {
@@ -316,7 +314,7 @@ fn place_is_car(ws: &Workspace, place: &Place, car: &Vehicle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
     use garagekit_meta::conflicts;
 
     struct State {
@@ -364,7 +362,7 @@ mod tests {
             .with_context_setup(theme::install)
             .build_ui_state(
                 |ui, state: &mut State| {
-                    state.opened = state.page.show(ui, &state.ws, &state.conflicts, false);
+                    state.opened = state.page.show(ui, &state.ws, &state.conflicts, &[], false);
                 },
                 State {
                     page: ConflictsPage::default(),
@@ -385,6 +383,7 @@ mod tests {
         let mut h = harness();
         h.run_steps(4);
         assert!(!h.state().page.show_info);
+        assert_eq!(h.get_by_label("Show info").accesskit_node().role(), egui::accesskit::Role::Switch);
         h.get_by_label("Show info").click();
         h.run_steps(4);
         assert!(h.state().page.show_info);

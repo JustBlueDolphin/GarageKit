@@ -1,6 +1,9 @@
+[workspace.package]
+version = "0.1.6-beta.1"
+
 [workspace]
 resolver = "2"
-members = ["crates/garagekit", "crates/garagekit-core", "crates/garagekit-meta", "crates/garagekit-livery"]
+members = ["crates/garagekit", "crates/garagekit-core", "crates/garagekit-meta", "crates/garagekit-livery", "crates/garagekit-mcp"]
 
 [profile.release]
 opt-level = 3

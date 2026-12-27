@@ -15,7 +15,7 @@ const IMAGE_TYPES: [&str; 9] = ["png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff
 enum Msg {
     Cars(Result<Arc<Vec<Car>>, String>),
     Thumb(PathBuf, Result<(u32, u32, egui::ColorImage), String>),
-    LiveryThumb(usize, usize, egui::ColorImage),
+    LiveryThumb(usize, usize, String, Option<egui::ColorImage>),
     Checked(u64, Check),
     Progress(f32, String),
     Done(Result<Report, String>),
@@ -47,7 +47,11 @@ pub struct LiveryPage {
     pub(crate) generation: u64,
     pub(crate) checked_generation: u64,
     pub(crate) thumbs: HashMap<PathBuf, Result<(u32, u32, egui::TextureHandle), String>>,
-    livery_thumbs: HashMap<(usize, usize), egui::TextureHandle>,
+    // Missing means not requested, None is pending, Err is a finished failure.
+    livery_thumbs: HashMap<(usize, usize), Option<Result<egui::TextureHandle, ()>>>,
+    thumb_source: (usize, String),
+    pending_images: std::collections::HashSet<PathBuf>,
+    checking: bool,
     pub(crate) running: bool,
     pub(crate) progress: (f32, String),
     pub(crate) report: Option<Result<Report, String>>,
@@ -73,12 +77,15 @@ impl Default for LiveryPage {
             selected_row: None,
             new_folder: true,
             out_dir: String::new(),
-            save_dds: true,
+            save_dds: false,
             check: None,
             generation: 1,
             checked_generation: 0,
             thumbs: HashMap::new(),
             livery_thumbs: HashMap::new(),
+            thumb_source: (0, String::new()),
+            pending_images: Default::default(),
+            checking: false,
             running: false,
             progress: (0.0, String::new()),
             report: None,
@@ -131,14 +138,18 @@ impl LiveryPage {
                     self.cars_error = Some(e);
                 }
                 Msg::Thumb(p, r) => {
+                    self.pending_images.remove(&p);
+                    if !self.rows.iter().any(|row| row.path == p) { continue; }
                     let r = r.map(|(w, h, img)| (w, h, ctx.load_texture(p.display().to_string(), img, egui::TextureOptions::LINEAR)));
                     self.thumbs.insert(p, r);
                 }
-                Msg::LiveryThumb(c, l, img) => {
-                    let h = ctx.load_texture(format!("livery {c}/{l}"), img, egui::TextureOptions::LINEAR);
-                    self.livery_thumbs.insert((c, l), h);
+                Msg::LiveryThumb(c, l, texture, img) => {
+                    if c != self.car || texture != self.texture { continue; }
+                    let result = img.map(|img| ctx.load_texture(format!("livery {c}/{l}"), img, egui::TextureOptions::LINEAR)).ok_or(());
+                    self.livery_thumbs.insert((c, l), Some(result));
                 }
                 Msg::Checked(g, c) => {
+                    self.checking = false;
                     if g == self.generation {
                         self.check = Some(c);
                         self.checked_generation = g;
@@ -180,6 +191,7 @@ impl LiveryPage {
 
     pub(crate) fn dirty(&mut self) {
         self.generation += 1;
+        self.thumbs.retain(|path, _| self.rows.iter().any(|r| r.path == *path));
     }
 
     fn add_images(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context, replace: Option<usize>) {
@@ -194,15 +206,15 @@ impl LiveryPage {
                 None => SaveAs::New { model_name: String::new() },
             };
             self.rows.push(Row { path: path.clone(), save_as, new_name: String::new(), shop_name, label: String::new() });
-            if !self.thumbs.contains_key(&path) {
+            if !self.thumbs.contains_key(&path) && self.pending_images.insert(path.clone()) {
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let r = imaging::load(&path).map_err(|e| e.0).map(|img| {
+                crate::preview_task(move || {
+                    let r = guarded(|| imaging::load(&path).map_err(|e| e.0).map(|img| {
                         let (w, h) = (img.width(), img.height());
                         let scale = 160.0 / w.max(h) as f32;
                         let small = imaging::resize(&img, ((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
                         (w, h, egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()))
-                    });
+                    })).and_then(|r| r);
                     let _ = tx.send(Msg::Thumb(path, r));
                     ctx.request_repaint();
                 });
@@ -296,14 +308,15 @@ impl LiveryPage {
         let naming = Naming::for_car(&data.ws, car, self.template);
 
         // Re-check in the background whenever the job changed.
-        if self.checked_generation != self.generation && !self.running && !self.rows.is_empty() {
+        if self.checked_generation != self.generation && !self.checking && !self.running && !self.rows.is_empty() {
+            self.checking = true;
             self.checked_generation = self.generation;
             // The old result describes the old rows; showing it (or enabling Make on it) would be wrong.
             self.check = None;
             let (tx, ctx2, data2) = (self.tx.clone(), ctx.clone(), data.clone());
             let (car2, template2, texture2, items, output, save_dds, g) =
                 (car.clone(), self.template, self.texture.clone(), self.items(), self.output(), self.save_dds, self.generation);
-            std::thread::spawn(move || {
+            crate::preview_task(move || {
                 let job = Job { workspace: &data2.ws, car: car2, template_livery: template2, template_texture: texture2, items, output, save_dds };
                 let c = guarded(|| check(&job)).unwrap_or_else(|e| Check { issues: vec![e], ..Default::default() });
                 let _ = tx.send(Msg::Checked(g, c));
@@ -311,29 +324,31 @@ impl LiveryPage {
             });
         }
 
-        // Existing livery previews, decoded once per car.
+        // A different template texture invalidates all previously decoded previews.
+        if self.thumb_source.0 != self.car || self.thumb_source.1 != self.texture {
+            self.thumb_source = (self.car, self.texture.clone());
+            self.livery_thumbs.clear();
+        }
         for (li, l) in car.liveries.iter().enumerate() {
             let key = (self.car, li);
             if self.livery_thumbs.contains_key(&key) || l.escrowed {
                 continue;
             }
             let Some(f) = l.file else { continue };
-            // Placeholder so it's only started once; replaced when the decode lands.
-            self.livery_thumbs.insert(key, ctx.load_texture("loading", egui::ColorImage::filled([1, 1], p.input), egui::TextureOptions::LINEAR));
+            self.livery_thumbs.insert(key, None);
             let (tx, ctx2, path, want) = (self.tx.clone(), ctx.clone(), data.ws.file_path(f), self.texture.clone());
-            std::thread::spawn(move || {
-                let img = (|| {
+            crate::preview_task(move || {
+                let img = guarded(|| {
                     let bytes = std::fs::read(&path).ok()?;
                     let res = Resource::from_bytes(&bytes, GraphicsMode::Load).ok()?;
                     let all = yft_textures(&res).ok()?;
                     let t = all.iter().find(|t| t.name_or_empty() == want).or_else(|| all.iter().max_by_key(|t| t.data_bytes))?;
                     let (w, h, px) = decode_rgba(&res, t, pick_mip(t, 160)).ok()?;
-                    Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px))
-                })();
-                if let Some(img) = img {
-                    let _ = tx.send(Msg::LiveryThumb(key.0, key.1, img));
-                    ctx2.request_repaint();
-                }
+                    let (w, h, px) = crate::shrink_rgba(w as usize, h as usize, &px, 160);
+                    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &px))
+                }).ok().flatten();
+                let _ = tx.send(Msg::LiveryThumb(key.0, key.1, want, img));
+                ctx2.request_repaint();
             });
         }
 
@@ -657,7 +672,7 @@ impl LiveryPage {
                         self.dirty();
                     }
                 });
-                ui.label(theme::muted("Makes a folder laid out like your resource. Copy it over the resource to install."));
+                ui.label(theme::muted("Exports a copy of each affected resource. Use WHAT_CHANGED.txt to install just the changed files."));
             } else {
                 ui.label(theme::muted("Writes straight into the car's resource. Every file it changes is backed up first."));
             }
@@ -676,6 +691,16 @@ impl LiveryPage {
             {
                 for issue in &c.issues {
                     status_line(ui, p.bad, "Fix this before making liveries.", issue);
+                }
+                if !c.affected.is_empty() {
+                    let action = if self.new_folder { "Exporting copies of" } else { "Editing" };
+                    let color = if c.resources.len() > 1 { p.warn } else { p.text };
+                    ui.label(RichText::new(format!("{action} {}", c.resources.join(", "))).color(color));
+                    ui.collapsing(format!("Review {} affected files", c.affected.len()), |ui| {
+                        for path in &c.affected {
+                            ui.label(theme::tech(path.display().to_string()));
+                        }
+                    });
                 }
             }
             let why = if self.running {
@@ -742,9 +767,9 @@ impl LiveryPage {
                         ui.label(theme::muted(n));
                     }
                     ui.label(theme::muted(if !self.made_in_place {
-                        "Once the new folder is copied over the resource, reload to see the liveries here."
+                        "Use WHAT_CHANGED.txt to install only the changed files, then reload the resource."
                     } else {
-                        "Reload to see the new liveries here."
+                        "Reload to see your liveries. RESTORE.txt lists the backups and any new files to remove."
                     }));
                     ui.horizontal_wrapped(|ui| {
                         if theme::accent_button(ui, &icons::label(icons::RELOAD, "Reload now")).on_hover_text("Reads the folder again").clicked() {
@@ -752,6 +777,9 @@ impl LiveryPage {
                         }
                         if ui.button(icons::label(icons::FILE, "What to do next")).clicked() {
                             let _ = std::process::Command::new("notepad").arg(&r.instructions_path).spawn();
+                        }
+                        if self.made_in_place && ui.button("Undo instructions").clicked() {
+                            let _ = std::process::Command::new("notepad").arg(r.instructions_path.with_file_name("RESTORE.txt")).spawn();
                         }
                         if ui.button(icons::label(icons::OPEN_FOLDER, "Open folder")).clicked() {
                             show_in_explorer(&r.instructions_path);
@@ -779,7 +807,7 @@ impl LiveryPage {
                 Some(Ok((_, _, t))) => Some((t.clone(), r.shop_name.clone())),
                 _ => None,
             });
-            let fallback = self.livery_thumbs.get(&(self.car, self.template)).map(|t| (t.clone(), car.liveries[self.template].shop_name.clone()));
+            let fallback = self.livery_thumbs.get(&(self.car, self.template)).and_then(Option::as_ref).and_then(|r| r.as_ref().ok()).map(|t| (t.clone(), car.liveries[self.template].shop_name.clone()));
             if let Some((t, name)) = shown.or(fallback) {
                 let size = t.size_vec2();
                 let scale = (rect.width() / size.x).min(rect.height() / size.y);
@@ -812,11 +840,14 @@ impl LiveryPage {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                         checker(ui, rect);
-                        if let Some(t) = self.livery_thumbs.get(&(self.car, li)) {
+                        if let Some(Some(Ok(t))) = self.livery_thumbs.get(&(self.car, li)) {
                             ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&l.shop_name).font(theme::semibold(14.0)));
+                            if matches!(self.livery_thumbs.get(&(self.car, li)), Some(Some(Err(())))) {
+                                ui.label(theme::muted("Preview unavailable"));
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 if selected {
                                     theme::badge(ui, "Copy from", p.muted);

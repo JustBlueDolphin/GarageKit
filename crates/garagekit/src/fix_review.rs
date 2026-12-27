@@ -36,10 +36,8 @@ impl Kind {
 enum Change {
     Livery(LiveryFile),
     Sound { car: usize, sound: String },
-    /// Register one meta of a resource in its manifest.
-    Register { res: usize, meta: usize },
-    /// A new fxmanifest.lua listing the resource's metas.
-    Create { res: usize },
+    /// The exact source bytes and additions approved in the review.
+    Manifest { res: usize, edit: fixes::ManifestEdit, count: usize },
     Ids(fixes::IdChange),
     /// Shown with its reason, never applied.
     Blocked,
@@ -58,6 +56,7 @@ pub struct Row {
 }
 
 enum Step {
+    Preparing(Receiver<(String, Vec<Row>)>),
     Choose,
     Running(Receiver<Vec<(bool, String)>>),
     Done(Vec<(bool, String)>),
@@ -82,6 +81,20 @@ pub enum Outcome {
 }
 
 impl Review {
+    /// Reading and comparing files can be expensive. Keep the modal responsive
+    /// and allow cancellation while the worker assembles its immutable preview.
+    pub fn prepare(data: &Arc<Loaded>, ctx: &egui::Context, build: impl FnOnce(&Arc<Loaded>) -> Review + Send + 'static) -> Review {
+        let (tx, rx) = channel();
+        let (source, ctx) = (data.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&source)));
+            if let Ok(r) = ready { let _ = tx.send((r.title, r.rows)); }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        Review { data: data.clone(), title: "Review changes".into(), rows: vec![], step: Step::Preparing(rx) }
+    }
+
     /// Every fix GarageKit can make for car `i`; `only` keeps the ones of one Health line.
     pub fn for_car(data: &Arc<Loaded>, i: usize, only: Option<Kind>) -> Review {
         let ws = &data.ws;
@@ -95,8 +108,14 @@ impl Review {
         }
         if issues.iter().any(|x| x.fix == Some(Fix::OptimizeLiveries)) {
             for l in oversized_liveries(ws, v) {
-                let file = ws.file(l.file);
                 let name = file_name(&l.path);
+                let target = match fixes::livery_target(ws, i, l.file) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        rows.push(Row { on: false, kind: Kind::Liveries, title: format!("Can't shrink {name}"), detail: e.to_string(), preview: None, change: Change::Blocked });
+                        continue;
+                    }
+                };
                 rows.push(Row {
                     on: true,
                     kind: Kind::Liveries,
@@ -107,12 +126,12 @@ impl Review {
                         ws.resources[l.file.res].name
                     ),
                     preview: None,
-                    change: Change::Livery(LiveryFile { path: l.path.clone(), resource_root: ws.resources[l.file.res].root.clone(), rel: file.rel.clone() }),
+                    change: Change::Livery(target),
                 });
             }
         }
 
-        if let Some(s) = data.sounds.get().map(|s| &s[i]) {
+        if let Some(s) = data.sound(i) {
             let mut seen = vec![];
             for sound in s.issues.iter().filter_map(|f| f.suggested_sound.clone()) {
                 if seen.contains(&sound) {
@@ -142,7 +161,7 @@ impl Review {
                     title: format!("Create fxmanifest.lua for {}", r.name),
                     detail: format!("{} has no manifest, so FiveM won't start it. This new file lists its meta files so the game reads them.", r.name),
                     preview: Some(edit.added.trim_end().to_string()),
-                    change: Change::Create { res: v.res },
+                    change: Change::Manifest { res: v.res, edit, count: fixes::unregistered_metas(r).len() },
                 });
             }
         }
@@ -167,7 +186,7 @@ impl Review {
                         title: format!("Make the game read {}", r.metas[mi].rel),
                         detail: format!("Adds these lines to the end of {}/{man}. The old file is backed up next to it.", r.name),
                         preview: Some(edit.added.trim().to_string()),
-                        change: Change::Register { res: ri, meta: mi },
+                        change: Change::Manifest { res: ri, edit, count: 1 },
                     }),
                     Err(e) => rows.push(Row {
                         on: false,
@@ -202,7 +221,13 @@ impl Review {
                     detail: format!(
                         "Because {}. {}Every file is backed up next to it first.",
                         c.reason,
-                        if c.kind == fixes::IdKind::Kit { "Cars find kits by name, so they need no change. " } else { "This resource's cars that use it are changed to match. " }
+                        if c.kind == fixes::IdKind::Kit {
+                            "Cars find kits by name, so they need no change. "
+                        } else if c.kind == fixes::IdKind::Siren && c.old == "0" {
+                            "Cars set to no siren keep that setting. "
+                        } else {
+                            "This resource's cars that use it are changed to match. "
+                        }
                     ),
                     preview: Some(c.preview.clone()),
                     change: Change::Ids(c),
@@ -219,13 +244,16 @@ impl Review {
 
     /// The folders the user chose to stop counting.
     pub fn skips(&self) -> Vec<std::path::PathBuf> {
+        if matches!(&self.step, Step::Done(results) if results.iter().any(|(ok, _)| !ok)) {
+            return vec![];
+        }
         self.rows.iter().filter(|r| r.on).filter_map(|r| if let Change::Skip(p, _) = &r.change { Some(p.clone()) } else { None }).collect()
     }
 
     /// How many fixes can be made for a car, without reading any file (for its button).
     pub fn count(data: &Loaded, i: usize) -> usize {
         let fixes = data.issues[i].iter().filter(|x| x.fix.is_some()).count();
-        let sounds = data.sounds.get().map(|s| s[i].issues.iter().filter(|f| f.suggested_sound.is_some()).count().min(1)).unwrap_or(0);
+        let sounds = data.sound(i).map(|s| s.issues.iter().filter(|f| f.suggested_sound.is_some()).count().min(1)).unwrap_or(0);
         fixes + sounds
     }
 
@@ -236,6 +264,11 @@ impl Review {
             Step::Done(r) => Some(r),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn preparing(&self) -> bool {
+        matches!(self.step, Step::Preparing(_))
     }
 
     pub fn running(&self) -> bool {
@@ -255,32 +288,49 @@ impl Review {
 
     /// Draws the review as a modal window.
     pub fn show(&mut self, ctx: &egui::Context) -> Outcome {
+        if let Step::Preparing(rx) = &self.step {
+            match rx.try_recv() {
+                Ok((title, rows)) => {
+                    self.title = title;
+                    self.rows = rows;
+                    self.step = Step::Choose;
+                }
+                Err(TryRecvError::Disconnected) => self.step = Step::Done(vec![(false, "Could not prepare this review. No files were changed.".into())]),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Step::Running(rx) = &self.step {
             match rx.try_recv() {
                 Ok(results) => self.step = Step::Done(results),
-                Err(TryRecvError::Disconnected) => self.step = Step::Done(vec![(false, "Fixing stopped unexpectedly. Files that were already done have backups; the rest were not changed.".into())]),
+                Err(TryRecvError::Disconnected) => self.step = Step::Done(vec![(false, "Fixing stopped unexpectedly. Check the latest RESTORE.txt in .garagekit-recovery before retrying.".into())]),
                 Err(TryRecvError::Empty) => {}
             }
         }
         let p = theme::pal();
         let mut outcome = Outcome::Open;
         let mut start = false;
-        let modal = egui::Modal::new(egui::Id::unique("fix_review")).show(ctx, |ui| {
+        // A compact progress dialog must not constrain the review or receipt.
+        let id = egui::Id::unique(("fix_review", std::mem::discriminant(&self.step)));
+        let modal = egui::Modal::new(id).show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 80.0).clamp(320.0, 640.0);
             ui.set_width(width);
             ui.label(RichText::new(icons::label(icons::FIX, &self.title)).font(theme::semibold(18.0)).color(p.text));
             ui.add_space(4.0);
             let max_h = (ctx.content_rect().height() - 260.0).max(120.0);
             match &self.step {
+                Step::Preparing(_) => {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Checking files and preparing the review…"); });
+                    if ui.button("Cancel").clicked() { outcome = Outcome::Cancelled; }
+                }
                 Step::Choose => {
-                    ui.label(theme::muted("Tick what GarageKit should change. Every file is backed up before it changes, and nothing is written until you press Apply."));
+                    ui.label(theme::muted("Tick the changes to apply together. GarageKit backs up originals first. If a write fails, it tries to undo the group and flags anything that needs recovery."));
                     if self.rows.is_empty() {
                         ui.add_space(6.0);
                         ui.label("There is nothing left that GarageKit can fix here. Reload the folder if you changed files.");
                     }
                     ui.add_space(8.0);
                     let mut picked_sound = None;
-                    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().min_scrolled_height(max_h.min(320.0)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                         for (k, row) in self.rows.iter_mut().enumerate() {
                             let blocked = matches!(row.change, Change::Blocked);
                             let fill = if row.on { p.selection } else { egui::Color32::TRANSPARENT };
@@ -353,7 +403,11 @@ impl Review {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(theme::muted("Restart the resource (or the server) to load the changes. GarageKit reads the folder again when you close this."));
+                    if results.iter().all(|(ok, _)| *ok) {
+                        ui.label(theme::muted("Restart the resource to load the changes. GarageKit scans again when you close this."));
+                    } else {
+                        ui.label(theme::muted("Check the message above before trying again. Close to reload the folder."));
+                    }
                     ui.add_space(6.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::accent_button(ui, "Close").clicked() {
@@ -366,7 +420,7 @@ impl Review {
         // Escape or a click outside: cancel while choosing; wait while fixing; close when done.
         if modal.should_close() {
             match self.step {
-                Step::Choose => outcome = Outcome::Cancelled,
+                Step::Preparing(_) | Step::Choose => outcome = Outcome::Cancelled,
                 Step::Done(_) => outcome = Outcome::Applied,
                 Step::Running(_) => {}
             }
@@ -378,79 +432,76 @@ impl Review {
     }
 }
 
-/// Makes the chosen changes and says what happened to each, in plain words.
+/// Stage all requested edits and commit once. Scan exclusions also wait for success.
 fn apply(data: &Loaded, chosen: Vec<Change>) -> Vec<(bool, String)> {
-    let ws = &data.ws;
-    let mut out = vec![];
-    // One manifest edit per resource, with every chosen meta, from the file as it is now.
-    let mut manifests: BTreeMap<usize, (bool, Vec<usize>)> = BTreeMap::new();
-    let mut liveries = vec![];
-    let ids: Vec<fixes::IdChange> = chosen.iter().filter_map(|c| if let Change::Ids(c) = c { Some(c.clone()) } else { None }).collect();
-    for c in &chosen {
-        match c {
-            Change::Register { res, meta } => manifests.entry(*res).or_default().1.push(*meta),
-            Change::Create { res } => manifests.entry(*res).or_default().0 = true,
-            Change::Livery(f) => liveries.push(f.clone()),
-            Change::Sound { .. } | Change::Ids(_) | Change::Blocked => {}
-            Change::Skip(_, what) => out.push((true, format!("GarageKit no longer counts {what}. Count it again from the Conflicts page."))),
-        }
+    match try_apply(data, chosen) {
+        Ok(lines) => lines.into_iter().map(|s| (true, s)).collect(),
+        Err(e) => vec![(false, format!("Could not apply the selected fixes. {e}"))],
     }
-    for (res, (create, mut metas)) in manifests {
-        let r = &ws.resources[res];
-        if create {
-            metas = fixes::unregistered_metas(r);
-        }
-        let result = fixes::manifest_edit(r, &metas).and_then(|edit| Ok((edit.original.is_none(), fixes::apply_manifest_edit(&edit)?)));
-        out.push(match result {
-            Ok((true, _)) => (true, format!("Created {}/fxmanifest.lua listing {} meta file{}.", r.name, metas.len(), if metas.len() == 1 { "" } else { "s" })),
-            Ok((false, backup)) => (
-                true,
-                format!(
-                    "{}: the game now reads {} more meta file{}.{}",
-                    r.name,
-                    metas.len(),
-                    if metas.len() == 1 { "" } else { "s" },
-                    backup.map(|b| format!(" Backup: {}", file_name(&b))).unwrap_or_default()
-                ),
-            ),
-            Err(e) => (false, format!("{}: couldn't change the manifest ({e}).", r.name)),
-        });
-    }
-    for c in &chosen {
-        if let Change::Sound { car, sound } = c {
-            let name = ws.nice_name(&ws.vehicles[*car]);
-            out.push(match fixes::set_audio_name(ws, *car, sound) {
-                Ok(r) => (true, format!("{name} now uses the engine sound {sound}.{}", r.backup.map(|b| format!(" Backup: {}", file_name(&b))).unwrap_or_default())),
-                Err(e) => (false, format!("{name}: couldn't change the engine sound ({e}).")),
-            });
-        }
-    }
-    if !ids.is_empty() {
-        match fixes::apply_id_changes(ws, &ids) {
-            Ok(backups) => {
-                for c in &ids {
-                    let what = if c.kind.is_name() { "name" } else { "ID" };
-                    out.push((true, format!("The {} {} in {} now has the {what} {} (was {}).", c.kind.noun(), c.name, ws.resources[c.res].name, c.new, c.old)));
-                }
-                out.push((true, format!("{} file{} changed, each with a .bak backup next to it.", backups.len(), if backups.len() == 1 { "" } else { "s" })));
-            }
-            Err(e) => out.push((false, format!("The ID changes weren't made: {e}."))),
-        }
-    }
-    if !liveries.is_empty() {
-        let r = fixes::optimize_liveries(&liveries);
-        for (p, old, new) in &r.optimized {
-            out.push((true, format!("Shrank {}: {} MiB → {} MiB.", file_name(p), old >> 20, new >> 20)));
-        }
-        for (p, why) in &r.skipped {
-            out.push((false, format!("Left {} as it was: {why}.", file_name(p))));
-        }
-    }
-    out
 }
 
-/// One row per copy GarageKit could stop counting. Same-name copies are ticked (FiveM starts only
-/// one of them); a resource whose files are all in another is the user's call.
+fn try_apply(data: &Loaded, chosen: Vec<Change>) -> std::io::Result<Vec<String>> {
+    let ws = &data.ws;
+    let mut batch = fixes::repair_batch(&ws.root);
+    let mut out = vec![];
+    let mut manifests: BTreeMap<usize, (fixes::ManifestEdit, usize)> = BTreeMap::new();
+    let mut ids = vec![];
+    let mut resources = std::collections::BTreeSet::new();
+    for c in chosen {
+        match c {
+            Change::Manifest { res, edit, count } => {
+                resources.insert(res);
+                if let Some((earlier, total)) = manifests.get_mut(&res) {
+                    if earlier.path != edit.path || earlier.original != edit.original || edit.original.is_none() {
+                        return Err(std::io::Error::other("Manifest previews disagree. Reload and review the files again."));
+                    }
+                    earlier.added.push_str(&edit.added);
+                    *total += count;
+                } else {
+                    manifests.insert(res, (edit, count));
+                }
+            }
+            Change::Livery(f) => {
+                let ri = ws.resources.iter().position(|r| r.root == f.resource_root).ok_or_else(|| std::io::Error::other("The livery resource is no longer available."))?;
+                resources.insert(ri);
+                let (old, new, _) = fixes::prepare_livery(&mut batch, &f)?;
+                out.push(format!("Shrank {} from {} MiB to {} MiB.", f.path.display(), old >> 20, new >> 20));
+            }
+            Change::Sound { car, sound } => {
+                let result = fixes::prepare_sound(&mut batch, ws, car, &sound)?;
+                resources.insert(ws.vehicles[car].res);
+                out.push(format!("{} now uses the engine sound {sound} in {}.", ws.nice_name(&ws.vehicles[car]), result.file.display()));
+            }
+            Change::Ids(c) => {
+                resources.insert(c.res);
+                let what = if c.kind.is_name() { "name" } else { "ID" };
+                out.push(format!("The {} {} in {} now has the {what} {} (was {}).", c.kind.noun(), c.name, ws.resources[c.res].name, c.new, c.old));
+                ids.push(c);
+            }
+            Change::Skip(_, what) => out.push(format!("GarageKit no longer counts {what}. Count it again from the Conflicts page.")),
+            Change::Blocked => {}
+        }
+    }
+    for (res, (edit, count)) in manifests {
+        fixes::prepare_manifest(&mut batch, &edit)?;
+        let r = &ws.resources[res];
+        let plural = if count == 1 { "" } else { "s" };
+        out.push(if edit.original.is_none() {
+            format!("Created {}/fxmanifest.lua listing {count} meta file{plural}.", r.name)
+        } else {
+            format!("In {}, the game now reads {count} more meta file{plural}.", r.name)
+        });
+    }
+    fixes::prepare_id_changes(&mut batch, ws, &ids)?;
+    for ri in resources { ws.resources[ri].verify_current()?; }
+    if !batch.is_empty() {
+        batch.commit()?;
+        out.push(format!("Backups and undo instructions are listed in {}", batch.receipt().display()));
+    }
+    Ok(out)
+}
+
+/// Every scan exclusion requires a separate explicit choice.
 fn copy_rows(data: &Loaded, skips: Vec<fixes::CopySkip>) -> Vec<Row> {
     let ws = &data.ws;
     skips
@@ -462,25 +513,66 @@ fn copy_rows(data: &Loaded, skips: Vec<fixes::CopySkip>) -> Vec<Row> {
                 (
                     format!("Stop counting the copy of {} in {here}", r.name),
                     format!(
-                        "FiveM starts only one resource called {}, so this copy and the one in {there} never run together. {}GarageKit just leaves it out of its checks; no files change.",
-                        r.name,
-                        if c.identical { "Both have the same stream files. " } else { "Their files differ: tick this only if your server starts the other one. " }
+                        "{} Tick this only if your server starts {there} instead of {here}. GarageKit leaves {here} out of its checks. No files change.",
+                        if c.identical { "Both folders have matching file lists and contents." } else { c.difference.as_deref().unwrap_or("The contents could not be confirmed identical.") }
                     ),
                 )
             } else {
                 (
                     format!("Stop counting {} ({here})", r.name),
                     format!(
-                        "All {} of its stream files are also in {} ({there}), so it looks like an older or unpacked copy. Tick this only if your server doesn't start {}. No files change.",
+                        "All {} stream filenames also appear in {} ({there}). Their contents may differ. Tick this only if your server doesn't start {}. No files change.",
                         c.files, o.name, r.name
                     ),
                 )
             };
-            Row { on: c.identical, kind: Kind::Copies, title, detail, preview: None, change: Change::Skip(r.root.clone(), here) }
+            Row { on: false, kind: Kind::Copies, title, detail, preview: None, change: Change::Skip(r.root.clone(), here) }
         })
         .collect()
 }
 
 fn file_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use garagekit_meta::workspace::Workspace;
+    use std::fs;
+
+    #[test]
+    fn mixed_review_is_bound_to_approved_bytes_and_commits_together() {
+        for stale in ["vehicles.meta", "fxmanifest.lua", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let manifest = root.join("fxmanifest.lua");
+            let car = root.join("vehicles.meta");
+            let xml = "<CVehicleModelInfo__InitDataList><InitDatas><Item><modelName>car</modelName><audioNameHash>OLD</audioNameHash></Item></InitDatas></CVehicleModelInfo__InitDataList>";
+            fs::write(&manifest, "fx_version 'cerulean'\n").unwrap();
+            fs::write(&car, xml).unwrap();
+            let data = Loaded::new(Workspace::load(root));
+            let edit = fixes::manifest_edit(&data.ws.resources[0], &[0]).unwrap();
+            if !stale.is_empty() {
+                fs::write(root.join(stale), "external save").unwrap();
+            }
+            let before = (fs::read(&manifest).unwrap(), fs::read(&car).unwrap());
+            let results = apply(&data, vec![
+                Change::Manifest { res: 0, edit, count: 1 },
+                Change::Sound { car: 0, sound: "FUTO".into() },
+            ]);
+            if stale.is_empty() {
+                assert!(results.iter().all(|(ok, _)| *ok), "{results:?}");
+                assert!(fs::read_to_string(&manifest).unwrap().contains("VEHICLE_METADATA_FILE"));
+                assert!(fs::read_to_string(&car).unwrap().contains(">FUTO<"));
+                let receipt = fs::read_dir(root.join(".garagekit-recovery")).unwrap().next().unwrap().unwrap().path().join("RESTORE.txt");
+                let guide = fs::read_to_string(receipt).unwrap();
+                assert!(guide.contains("vehicles.meta") && guide.contains("fxmanifest.lua") && guide.contains("All 2 files were saved"));
+            } else {
+                assert!(results.iter().all(|(ok, _)| !*ok), "{results:?}");
+                assert_eq!((fs::read(&manifest).unwrap(), fs::read(&car).unwrap()), before);
+                assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+            }
+        }
+    }
 }

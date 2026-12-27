@@ -1,4 +1,43 @@
-# GarageKit status and next steps (handoff, 2026-11-11)
+# GarageKit developer status
+
+**Made with AI** · Windows beta 0.1.6-beta.1 · 27 December 2026
+
+## Current beta
+
+The workspace version is shared by all five crates. The desktop app and optional stdio MCP
+companion ship together. See the [beta test plan](../../BETA-TESTING.md) and [MCP setup](../../MCP.md).
+This candidate targets opt-in testing on offline copies. Leave live server folders untouched.
+
+- Packs check manifest activation, protected files, audio headers, kit names, IDs and references.
+  The writer verifies the whole staged set before publishing folders. A late failure identifies
+  any completed folders. It never recursively removes a previously published folder.
+- Repair plans retain exact XML ranges and reviewed bytes. The shared write batch backs up
+  originals, writes a recovery log with SHA-256 values, then commits staged files. Failure
+  triggers reverse rollback with checks for intervening edits.
+- Livery jobs validate kit, model and label ownership. A separate export streams unchanged
+  files. In-place installation records backups across resources and removal steps for new files.
+- Background workers prepare conflict reviews. Active writes block folder changes, reloads
+  and window closing until the app has a result. The scan includes sound-only warnings.
+
+## Verify a candidate
+
+1. Run `cargo test --workspace --locked`. Add `GARAGEKIT_TEST_LIVERY_CAR` and repeat the suite
+   with an unlocked, disposable fixture. Run `cargo run --locked -p garagekit-livery --example livery_e2e`
+   to check both export modes, decoded textures and undo. Use a fixture you can test locally.
+2. Run `cargo test --locked --release -p garagekit-meta --test checks_prop --test fuzz -- --ignored`.
+   The separate ignored desktop tests use `GARAGEKIT_TEST_SERVER` for read-only scans.
+   `GARAGEKIT_TEST_FIX_COPY` must point to a separate throwaway copy. The repair test edits it.
+3. Run `.\scripts\package-windows.ps1` on Windows. The package script checks versions,
+   attribution, the executable version reported by MCP and every ZIP entry. It remaps local
+   Rust source locations and checks both executables for the profile, Cargo, project and
+   target paths before packaging. Use a fresh destination for repeat builds. Windows CI
+   runs the default tests and package step.
+4. Extract the ZIP on a clean Windows machine. Check desktop startup, settings migration,
+   scaling, graphics and file permissions. Exercise the MCP permissions if enabled. Test
+   handling, tuning kits, liveries, sirens, lights and merged audio in FiveM before promoting
+   a build beyond beta. Previous in-game results below describe older builds.
+
+## Historical handoff from 11 November 2026
 
 GarageKit: one Windows app (Rust, egui 0.37) for everything about the cars on a FiveM server:
 health checks, model/texture stats, mods, conflicts, engine sounds, packs, and the YFT Livery
@@ -65,9 +104,9 @@ for the Liveries page's behaviour.
   crash-safe workers (load/pack/livery scan/check/make), pack Build disabled while the plan has errors, min window 800x600,
   compact folder card, Textures tab shows real mip-chain memory. GUI tests use their own cache folder.
 
-## Next steps (in order)
-1. Release v0.1.2 (audio limit info, Gabz-style packs with splitting, livery optimizer) when the user asks.
-2. In-game tests done: made liveries, merged packs, the sound fix, split packs with merged audio, optimized liveries. Not yet heard by ear: merged engine sounds.
-3. CI workflow (`.github/workflows/ci.yml`, tests + build with MSVC) is a local commit; pushing it needs `gh auth refresh -h github.com -s workflow`.
-4. Known gaps: legacy sub-4x4 mip tails keep old bytes; kit IDs > 65535 flagged as errors (not verified in game);
-   clippy isn't installed for the gnu toolchain; `theme::toggle` has no accessible name.
+## Historical validation limits
+
+Past in-game checks covered livery creation, merged and split packs, an engine sound fix
+and optimized liveries. Playback of merged engine sounds still needs verification by ear.
+Legacy mip tails below 4×4 retain their original bytes. The kit ID range check above 65535
+still needs confirmation in game.

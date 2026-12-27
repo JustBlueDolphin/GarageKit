@@ -32,6 +32,17 @@ pub struct Place {
     pub file: String,
     pub line: Option<u32>,
     pub detail: String,
+    /// Exact definition in the scanned meta text. A display line can contain many items.
+    /// Non-definition locations (a car referring to an ID, for example) never identify a write target.
+    #[serde(skip)]
+    pub(crate) definition_span: Option<std::ops::Range<usize>>,
+}
+
+impl Place {
+    fn definition(mut self, span: &std::ops::Range<usize>) -> Self {
+        self.definition_span = Some(span.clone());
+        self
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Conflict {
@@ -70,39 +81,37 @@ fn push(
 }
 // Structural equality ignores comments, indentation and attribute order, but preserves
 // text case, child order and values. No lossy hash determines whether two blocks agree.
-fn canonical(src: &str) -> String {
+pub(crate) fn canonical(src: &str) -> String {
     fn token(out: &mut String, value: &str) {
         out.push_str(&value.len().to_string());
         out.push(':');
         out.push_str(value);
     }
-    fn node(n: roxmltree::Node<'_, '_>, out: &mut String) {
-        if n.is_element() {
-            out.push('<');
-            token(out, n.tag_name().name());
+    let Some(doc) = xml::parse(src) else { return src.to_owned() };
+    let mut result = String::new();
+    let mut stack = vec![(doc.root_element(), false)];
+    while let Some((n, closing)) = stack.pop() {
+        if closing {
+            result.push('/');
+        } else if n.is_element() {
+            result.push('<');
+            token(&mut result, n.tag_name().name());
             let mut attrs: Vec<_> = n.attributes().map(|a| (a.name(), a.value())).collect();
             attrs.sort_unstable();
             for (k, v) in attrs {
-                token(out, k);
-                token(out, v);
+                token(&mut result, k);
+                token(&mut result, v);
             }
-            out.push('>');
-            for c in n.children() {
-                node(c, out);
-            }
-            out.push('/');
+            result.push('>');
+            stack.push((n, true));
+            stack.extend(n.children().rev().map(|child| (child, false)));
         } else if n.is_text() {
             let t = n.text().unwrap_or("").trim();
             if !t.is_empty() {
-                token(out, t);
+                token(&mut result, t);
             }
         }
     }
-    let Some(doc) = xml::parse(src) else {
-        return src.to_owned();
-    };
-    let mut result = String::new();
-    node(doc.root_element(), &mut result);
     result
 }
 fn duplicates(
@@ -167,6 +176,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                 file: m.rel.clone(),
                 line: Some(line),
                 detail,
+                definition_span: None,
             };
             let body = |span: &std::ops::Range<usize>| m.text.get(span.clone()).unwrap_or("");
             for k in &m.data.kits {
@@ -177,7 +187,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                         k.kit_name,
                         k.id_raw.as_deref().unwrap_or("missing")
                     ),
-                );
+                ).definition(&k.span);
                 add(&mut kits, &k.kit_name, place.clone(), body(&k.span));
                 if let Some(id) = k.id {
                     add(&mut kit_ids, &id.to_string(), place.clone(), body(&k.span));
@@ -186,7 +196,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                     // High confidence: FiveM ModKitIdRelocation.cpp uses uint16_t and
                     // NUM_MODKIT_INDICES=65536 (vanilla's 1024-slot limit does not apply).
                     // https://github.com/citizenfx/fivem/blob/master/code/components/gta-streaming-five/src/ModKitIdRelocation.cpp
-                    if k.id.is_none_or(|id| id > 65535) {
+                    if invalid_kit_id(k.id) {
                         ranges
                             .entry((ModKitRange, LevelKey::Error, raw.clone()))
                             .or_default()
@@ -213,16 +223,9 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                             if is_siren { "siren" } else { "light" },
                             b.name.as_deref().unwrap_or("unnamed")
                         ),
-                    );
+                    ).definition(&b.span);
                     add(map, &id.to_string(), place.clone(), body(&b.span));
-                    if is_siren && id == 0 {
-                        ranges
-                            .entry((kind, LevelKey::Error, id.to_string()))
-                            .or_default()
-                            .push(place);
-                    } else {
-                        check_range(&mut ranges, kind, id, place);
-                    }
+                    check_range(&mut ranges, kind, id, place, true);
                 }
             }
             for v in &m.data.variations {
@@ -242,7 +245,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                 ] {
                     if let Some(id) = id {
                         refs.entry(id.to_string()).or_default().push(place.clone());
-                        check_range(&mut ranges, kind, id, place.clone());
+                        check_range(&mut ranges, kind, id, place.clone(), false);
                     }
                 }
             }
@@ -258,7 +261,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                 add(
                     &mut handling,
                     &h.handling_name,
-                    p(h.line, h.handling_name.clone()),
+                    p(h.line, h.handling_name.clone()).definition(&h.span),
                     body(&h.span),
                 );
             }
@@ -415,6 +418,7 @@ pub fn scan(ws: &Workspace) -> Vec<Conflict> {
                     file: file.rel.clone(),
                     line: None,
                     detail: format!("{} bytes", file.size),
+                    definition_span: None,
                 }
             })
             .collect();
@@ -501,6 +505,7 @@ fn audio_limit(ws: &Workspace, out: &mut Vec<Conflict>) {
                             file: m.file_name.clone(),
                             line: Some(df.line as u32),
                             detail: f.rel.clone(),
+                            definition_span: None,
                         });
                     }
                 }
@@ -538,31 +543,41 @@ enum LevelKey {
     Error,
     Warning,
 }
-fn check_range(
-    ranges: &mut HashMap<(ConflictKind, LevelKey, String), Vec<Place>>,
-    kind: ConflictKind,
-    id: u64,
-    place: Place,
-) {
+pub(crate) fn invalid_kit_id(id: Option<u64>) -> bool {
+    id.is_none_or(|id| id > u16::MAX as u64)
+}
+
+/// Pack checks and the scanner must agree, including on zero as a reference.
+pub(crate) fn setting_level(siren: bool, id: u64, definition: bool) -> Option<Level> {
     // CodeWalker PSO schema gives lightSettings and sirenSettings UByte storage (high confidence).
     // https://github.com/dexyfex/CodeWalker/blob/master/CodeWalker.Core/GameFiles/MetaTypes/PsoTypes.cs
     // SSLA's author documents reserved 0/255/65535 and per-client installation.
     // 0 is allowed here as the carvariations "no siren" sentinel.
     // https://github.com/cpast/SirenSetting_Limit_Remover/blob/master/README.md
-    let level = if kind == ConflictKind::SirenRange {
-        if id == 255 || id >= 65535 {
-            Some(LevelKey::Error)
+    if siren {
+        if (definition && id == 0) || id == 255 || id >= 65535 {
+            Some(Level::Error)
         } else if id > 255 {
-            Some(LevelKey::Warning)
+            Some(Level::Warning)
         } else {
             None
         }
     } else if id > 255 {
-        Some(LevelKey::Error)
+        Some(Level::Error)
     } else {
         None
-    };
-    if let Some(level) = level {
+    }
+}
+
+fn check_range(
+    ranges: &mut HashMap<(ConflictKind, LevelKey, String), Vec<Place>>,
+    kind: ConflictKind,
+    id: u64,
+    place: Place,
+    definition: bool,
+) {
+    if let Some(severity) = setting_level(kind == ConflictKind::SirenRange, id, definition) {
+        let level = if severity == Level::Error { LevelKey::Error } else { LevelKey::Warning };
         ranges
             .entry((kind, level, id.to_string()))
             .or_default()

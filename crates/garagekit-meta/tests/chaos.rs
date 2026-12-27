@@ -17,6 +17,39 @@ fn write(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
 
 const MANIFEST: &str = "fx_version 'cerulean'\ngame 'gta5'\nfiles { 'data/*.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'data/vehicles.meta'\n";
 
+#[cfg(windows)]
+#[test]
+fn inaccessible_headers_block_writes_and_do_not_cache_an_unlocked_result() {
+    use garagekit_meta::{cache::ScanCache, pack};
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    write(root, "car/fxmanifest.lua", MANIFEST);
+    write(root, "car/data/vehicles.meta", vehicles_meta(&["test_car"]));
+    write(root, "car/stream/test_car.yft", b"RSC7 test");
+    let ws = Workspace::load(root);
+    let checked = pack::plan(&ws, &[0], "packed", 1);
+    assert!(!checked.has_errors());
+    let file = root.join("car/stream/test_car.yft");
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    assert!(pack::apply(&checked, out.path()).unwrap_err().to_string().contains("test_car.yft"));
+    assert!(ws.resources[0].verify_current().is_err());
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    drop(lock);
+    fs::write(&file, b"FXAP test").unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let (limited, cache) = Workspace::load_cached(root, &ScanCache::new(root));
+    let r = &limited.resources[0];
+    assert!(resource_issues(r).iter().any(|i| i.text.contains("test_car.yft") && i.text.contains("incomplete")));
+    assert!(pack::plan(&limited, &[0], "packed", 1).has_errors());
+    drop(lock);
+    let (reloaded, _) = Workspace::load_cached(root, &cache);
+    assert!(reloaded.resources[0].inventory_error.is_none());
+    assert!(reloaded.resources[0].is_escrowed());
+    assert!(pack::plan(&reloaded, &[0], "packed", 1).has_errors());
+}
+
 fn vehicles_meta(models: &[&str]) -> String {
     let items: String = models.iter().map(|m| format!("<Item><modelName>{m}</modelName><handlingId>H</handlingId></Item>")).collect();
     format!("<CVehicleModelInfo__InitDataList><InitDatas>{items}</InitDatas></CVehicleModelInfo__InitDataList>")

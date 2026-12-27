@@ -303,15 +303,25 @@ pub fn big_accent_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     )
 }
 
-/// A pill switch, on = accent.
-pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
+/// One keyboard focus target and one accessible label for the switch and its text.
+pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let p = pal();
     let size = Vec2::new(36.0, 20.0);
-    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    let color = ui.visuals().text_color();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Body.resolve(ui.style()), color);
+    let gap = ui.spacing().item_spacing.x;
+    let full_size = Vec2::new(size.x + gap + text.size().x, size.y.max(text.size().y));
+    let (full, mut resp) = ui.allocate_exact_size(full_size, Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, label));
+    let rect = egui::Rect::from_center_size(full.left_center() + egui::vec2(size.x / 2.0, 0.0), size);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(full.expand(2.0), 4.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Outside);
+    }
+    ui.painter().galley(egui::pos2(rect.right() + gap, full.center().y - text.size().y / 2.0), text, color);
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let r = rect.height() / 2.0;
     let fill = if *on { p.accent } else { p.input };
@@ -320,20 +330,6 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 4.0, if *on { p.on_accent } else { p.muted });
     resp
-}
-
-/// Toggle switch followed by its label; clicking either flips it.
-pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
-    ui.horizontal(|ui| {
-        let r = toggle(ui, on);
-        let mut l = ui.add(egui::Label::new(label).sense(Sense::click()));
-        if l.clicked() {
-            *on = !*on;
-            l.mark_changed();
-        }
-        r.union(l)
-    })
-    .inner
 }
 
 /// Joined buttons where the chosen one gets the grey selection fill ("New folder | Into resource").

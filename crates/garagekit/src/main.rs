@@ -5,6 +5,7 @@ mod conflicts_page;
 mod fix_review;
 mod icons;
 mod livery_page;
+mod mcp_setup;
 mod pack_page;
 mod theme;
 #[cfg(test)]
@@ -26,12 +27,25 @@ use std::sync::{Arc, OnceLock};
 /// FiveM warns about ("oversized asset") and can fail to stream a segment above this.
 const OVERSIZE: u32 = 16 * 1024 * 1024;
 
+/// A tester can keep recent folders, preferences and caches away from their
+/// regular installation. eframe uses a Windows known folder by default.
+fn profile_dir() -> Option<PathBuf> {
+    std::env::var_os("GARAGEKIT_DATA_DIR").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
+        persistence_path: profile_dir().map(|p| p.join("app.ron")),
         viewport: egui::ViewportBuilder::default().with_title(concat!("GarageKit ", env!("CARGO_PKG_VERSION"))).with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("GarageKit", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+struct SoundScan {
+    cars: Vec<SoundInfo>,
+    unreadable: Vec<String>,
+    failed: bool,
 }
 
 struct Loaded {
@@ -43,7 +57,8 @@ struct Loaded {
     res_counts: Vec<(usize, usize)>,
     conflicts: Vec<Conflict>,
     /// Per car; filled in the background after the folder opens (it reads every audio file, ~2 s).
-    sounds: OnceLock<Vec<SoundInfo>>,
+    sounds: OnceLock<SoundScan>,
+    fixable: Vec<usize>,
 }
 
 impl Loaded {
@@ -64,12 +79,38 @@ impl Loaded {
             res_counts[v.res].0 += 1;
         }
         let conflicts = conflicts::scan(&ws);
-        Loaded { ws, issues, res_issues, res_counts, conflicts, sounds: OnceLock::new() }
+        // Plan availability on the scan worker. Rendering a clash list must never
+        // open XML or compare two folders' stream bytes.
+        let fixable = conflicts_page::fixable_indices(&ws, &conflicts);
+        Loaded { ws, issues, res_issues, res_counts, conflicts, sounds: OnceLock::new(), fixable }
     }
 
     fn fill_sounds(&self) {
-        let index = SoundIndex::build(&self.ws);
-        let _ = self.sounds.set((0..self.ws.vehicles.len()).map(|i| index.effective_sound(&self.ws, i)).collect());
+        let scan = std::panic::catch_unwind(|| {
+            let index = SoundIndex::build(&self.ws);
+            let cars = (0..self.ws.vehicles.len()).map(|i| index.effective_sound(&self.ws, i)).collect();
+            SoundScan { cars, unreadable: index.unreadable, failed: false }
+        }).unwrap_or_else(|_| SoundScan { cars: vec![], unreadable: vec![], failed: true });
+        let _ = self.sounds.set(scan);
+    }
+
+    fn sound(&self, car: usize) -> Option<&SoundInfo> {
+        self.sounds.get()?.cars.get(car)
+    }
+
+    fn severity(&self, car: usize) -> Option<Level> {
+        self.issues[car].iter().map(|i| i.level)
+            .chain(self.sound(car).into_iter().flat_map(|s| s.issues.iter().map(|f| f.level)))
+            .min().filter(|l| *l != Level::Info)
+    }
+
+    fn sound_notice(&self) -> Option<String> {
+        match self.sounds.get() {
+            None => Some("Checking engine sounds…".into()),
+            Some(s) if s.failed => Some("The engine sound scan stopped. Reload to try again.".into()),
+            Some(s) if !s.unreadable.is_empty() => Some(format!("{} audio file(s) could not be read. Results may be incomplete. First affected file is {}", s.unreadable.len(), s.unreadable[0])),
+            Some(_) => None,
+        }
     }
 }
 
@@ -131,6 +172,7 @@ struct App {
     thumbs_rx: Receiver<(PathBuf, Vec<(String, egui::ColorImage)>)>,
     /// The open fix review, if any.
     review: Option<fix_review::Review>,
+    mcp_setup: Option<mcp_setup::Setup>,
     /// Resource folders the user said are copies: left out of every scan (files untouched).
     skipped: Vec<PathBuf>,
 }
@@ -164,12 +206,14 @@ impl App {
             thumbs_tx,
             thumbs_rx,
             review: None,
+            mcp_setup: None,
             skipped: vec![],
         };
         theme::install(&cc.egui_ctx);
         if let Some(s) = cc.storage {
             app.dark = eframe::get_value(s, "dark").unwrap_or(true);
             app.advanced = eframe::get_value(s, "advanced").unwrap_or(false);
+            app.pack.ignore_escrowed = eframe::get_value(s, "ignore_escrowed").unwrap_or(true);
             app.skipped = eframe::get_value::<Vec<String>>(s, "skipped").unwrap_or_default().into_iter().map(PathBuf::from).collect();
             app.recent = eframe::get_value::<Vec<String>>(s, "recent").unwrap_or_default().into_iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
             if let Some(f) = eframe::get_value::<String>(s, "folder").map(PathBuf::from).filter(|p| p.is_dir()) {
@@ -181,7 +225,22 @@ impl App {
         app
     }
 
+    fn write_status(&self) -> Option<&'static str> {
+        if self.pack.building.is_some() {
+            Some("Writing the pack")
+        } else if self.livery.running {
+            Some("Making liveries")
+        } else if self.review.as_ref().is_some_and(|r| r.running()) {
+            Some("Applying fixes")
+        } else {
+            None
+        }
+    }
+
     fn open(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        // Open, recent folders, drops and every reload path meet here.
+        if self.write_status().is_some() { return; }
+        self.mcp_setup = None;
         // A review not yet applied points into the old scan; one that is applying finishes on it.
         if self.review.as_ref().is_some_and(|r| !r.running()) {
             self.review = None;
@@ -218,23 +277,31 @@ impl App {
         self.selected = None;
         self.back = None;
         // Resource indices change on reload, so a half-made pack selection would point at the wrong ones.
-        self.pack = Default::default();
+        self.pack.reset_for_folder();
         self.livery = Default::default();
         self.conflicts = Default::default();
         self.stats.clear();
         self.thumbs.clear();
+        // A previous scan's workers must not supply data for a reloaded path.
+        (self.stats_tx, self.stats_rx) = channel();
+        (self.thumbs_tx, self.thumbs_rx) = channel();
     }
 
-    /// Stats for a file, read in the background the first time it's asked for.
+    /// Reads file statistics once per folder and always resolves the request.
     fn stats_for(&mut self, path: PathBuf, ctx: &egui::Context) -> Option<&AssetStats> {
         if !self.stats.contains_key(&path) {
             self.stats.insert(path.clone(), None);
             let (tx, ctx, p) = (self.stats_tx.clone(), ctx.clone(), path.clone());
-            std::thread::spawn(move || {
-                if let Some(s) = garagekit_core::read_stats(&p) {
-                    let _ = tx.send((p, s));
-                    ctx.request_repaint();
-                }
+            preview_task(move || {
+                let stats = std::panic::catch_unwind(|| garagekit_core::read_stats(&p)).ok().flatten()
+                    .unwrap_or_else(|| AssetStats {
+                        path: p.display().to_string(),
+                        kind: garagekit_core::AssetKind::from_path(&p).unwrap_or(garagekit_core::AssetKind::Yft),
+                        status: StatsStatus::Error, error: Some("Reading stopped. Check the file and reload the folder.".into()),
+                        header: None, detail: None,
+                    });
+                let _ = tx.send((p, stats));
+                ctx.request_repaint();
             });
         }
         self.stats.get(&path).and_then(Option::as_ref)
@@ -245,13 +312,23 @@ impl App {
         if !self.thumbs.contains_key(&path) {
             self.thumbs.insert(path.clone(), None);
             let (tx, ctx, p) = (self.thumbs_tx.clone(), ctx.clone(), path.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send((p.clone(), decode_thumbs(&p)));
+            preview_task(move || {
+                let images = std::panic::catch_unwind(|| decode_thumbs(&p)).unwrap_or_default();
+                let _ = tx.send((p, images));
                 ctx.request_repaint();
             });
         }
         self.thumbs.get(&path).cloned().flatten()
     }
+}
+
+/// Decode at most two heavy previews at a time, independent of the number
+/// of files dropped or liveries in a kit. Leave the UI and writers independent.
+fn preview_task(task: impl FnOnce() + Send + 'static) {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2)
+        .thread_name(|i| format!("garagekit-preview-{i}")).build().ok());
+    if let Some(pool) = pool { pool.spawn_fifo(task); } else { rayon::spawn_fifo(task); }
 }
 
 type Thumbs = HashMap<String, egui::TextureHandle>;
@@ -293,6 +370,7 @@ fn shrink_rgba(w: usize, h: usize, px: &[u8], max: usize) -> (usize, usize, Vec<
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "advanced", &self.advanced);
+        eframe::set_value(storage, "ignore_escrowed", &self.pack.ignore_escrowed);
         eframe::set_value(storage, "skipped", &self.skipped.iter().map(|r| r.to_string_lossy().to_string()).collect::<Vec<_>>());
         eframe::set_value(storage, "dark", &self.dark);
         eframe::set_value(storage, "recent", &self.recent.iter().map(|r| r.to_string_lossy().to_string()).collect::<Vec<_>>());
@@ -303,6 +381,27 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Capture this before polling. A close or drop on the completion frame
+        // must not discard the receipt before the user can see it.
+        let writing = self.write_status();
+        if let Some(status) = writing {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ctx.input_mut(|i| i.raw.dropped_files.clear());
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if self.pack.building.is_some() { self.page = Page::Packs; }
+            if self.livery.running { self.page = Page::Liveries; }
+            egui::Panel::top("active_write").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.strong(status);
+                    ui.label("Keep GarageKit open. You can switch folders or close it when the result appears.");
+                });
+            });
+            ui.disable();
+        }
+        self.pack.poll();
         if let Some(rx) = &self.loading {
             match rx.try_recv() {
                 Ok(l) => {
@@ -332,7 +431,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
         }
         // A folder dropped onto the window opens it (the livery page takes dropped images itself).
-        if self.page != Page::Liveries || self.data.is_none() {
+        if writing.is_none() && (self.page != Page::Liveries || self.data.is_none()) {
             let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.is_dir()));
             if let Some(d) = dropped {
                 self.open(d, &ctx);
@@ -390,6 +489,11 @@ impl eframe::App for App {
 
         self.livery.poll(&data, &ctx);
         self.status_bar(ui, &data);
+        if let Some(setup) = &mut self.mcp_setup
+            && setup.show(&ctx, &data.ws.root)
+        {
+            self.mcp_setup = None;
+        }
         if let Some(review) = &mut self.review {
             match review.show(&ctx) {
                 fix_review::Outcome::Open => {}
@@ -421,7 +525,7 @@ impl eframe::App for App {
             Page::Packs => self.pack.show(ui, &data, self.advanced),
             Page::Conflicts => {
                 self.conflicts.skipped = self.skipped.iter().filter(|p| p.starts_with(&data.ws.root)).cloned().collect();
-                let car = self.conflicts.show(ui, &data.ws, &data.conflicts, self.advanced);
+                let car = self.conflicts.show(ui, &data.ws, &data.conflicts, &data.fixable, self.advanced);
                 if std::mem::take(&mut self.conflicts.open_packs) {
                     self.page = Page::Packs;
                 }
@@ -432,7 +536,7 @@ impl eframe::App for App {
                     }
                 }
                 if let Some(which) = self.conflicts.fix.take() {
-                    self.review = Some(fix_review::Review::for_conflicts(&data, &which));
+                    self.review = Some(fix_review::Review::prepare(&data, &ctx, move |data| fix_review::Review::for_conflicts(data, &which)));
                 }
                 if let Some(car) = car {
                     self.page = Page::Home;
@@ -450,7 +554,11 @@ impl eframe::App for App {
 
 /// Where the scan caches live. Tests use their own folder so they never evict the real app's entries.
 fn cache_dir() -> Option<PathBuf> {
-    if cfg!(test) { Some(std::env::temp_dir().join("garagekit-test-cache")) } else { garagekit_meta::cache::default_dir() }
+    if cfg!(test) {
+        Some(std::env::temp_dir().join("garagekit-test-cache"))
+    } else {
+        profile_dir().map(|p| p.join("cache")).or_else(garagekit_meta::cache::default_dir)
+    }
 }
 
 fn level_style(l: Level) -> (&'static str, Color32) {
@@ -460,10 +568,6 @@ fn level_style(l: Level) -> (&'static str, Color32) {
         Level::Warning => (icons::WARNING, p.warn),
         Level::Info => (icons::INFO, p.info),
     }
-}
-
-fn worst(issues: &[Issue]) -> Option<Level> {
-    issues.iter().map(|i| i.level).min().filter(|l| *l != Level::Info)
 }
 
 fn car_locked(ws: &Workspace, v: &Vehicle) -> bool {
@@ -543,7 +647,7 @@ impl App {
                     let full = f.display().to_string();
                     let shown = if self.advanced { full.clone() } else { f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| full.clone()) };
                     ui.label(RichText::new(icons::FOLDER).color(p.muted));
-                    let room = (ui.available_width() - if roomy { 620.0 } else { 300.0 }).clamp(60.0, 640.0);
+                    let room = (ui.available_width() - if roomy { 680.0 } else { 360.0 }).clamp(60.0, 640.0);
                     let h = ui.spacing().interact_size.y;
                     ui.allocate_ui_with_layout(egui::vec2(room, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(theme::tech(shown).color(p.muted)).truncate()).on_hover_text(full);
@@ -557,11 +661,15 @@ impl App {
                 {
                     self.open(f, &ctx);
                 }
+                if ui.small_button("MCP…").on_hover_text("Connect an AI client to this folder").clicked() {
+                    self.mcp_setup = Some(mcp_setup::Setup::new());
+                }
                 let jobs = [
                     (data.sounds.get().is_none(), "Checking engine sounds…"),
                     (self.livery.cars.is_none(), "Finding liveries…"),
                     (self.review.as_ref().is_some_and(|r| r.running()), "Fixing…"),
                     (self.pack.building.is_some(), "Writing pack…"),
+                    (self.livery.running, "Making liveries…"),
                 ];
                 for (_, what) in jobs.iter().filter(|(on, _)| *on) {
                     ui.add_space(6.0);
@@ -626,7 +734,7 @@ impl App {
         let ws = &data.ws;
         let p = theme::pal();
         let n = ws.vehicles.len();
-        let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+        let count = |l: Level| (0..data.issues.len()).filter(|&i| data.severity(i) == Some(l)).count();
         let (errors, warnings) = (count(Level::Error), count(Level::Warning));
         let locked = ws.vehicles.iter().filter(|v| car_locked(ws, v)).count();
         let right = egui::Layout::right_to_left(egui::Align::Center);
@@ -683,8 +791,8 @@ impl App {
                         .any(|s| s.to_lowercase().contains(&q));
                 hit && match self.filter {
                     Filter::All => true,
-                    Filter::Errors => worst(&data.issues[i]) == Some(Level::Error),
-                    Filter::Warnings => worst(&data.issues[i]) == Some(Level::Warning),
+                    Filter::Errors => data.severity(i) == Some(Level::Error),
+                    Filter::Warnings => data.severity(i) == Some(Level::Warning),
                     Filter::Locked => car_locked(ws, v),
                 }
             })
@@ -714,7 +822,7 @@ impl App {
                 let weak_font = if adv { egui::FontId::monospace(10.5) } else { egui::FontId::proportional(11.5) };
                 let weak = egui::TextFormat { color: p.muted, font_id: weak_font, ..Default::default() };
                 let is_locked = car_locked(ws, v);
-                let (g, c) = match worst(&data.issues[i]) {
+                let (g, c) = match data.severity(i) {
                     Some(l) => level_style(l),
                     None if is_locked => (icons::LOCKED, p.muted),
                     None => (icons::NAV_CARS, p.faint),
@@ -723,7 +831,7 @@ impl App {
                 text.append(&format!("{g}  "), 0.0, icon.clone());
                 let indent = ui.fonts_mut(|f| f.layout_no_wrap(format!("{g}  "), icon.font_id.clone(), c)).size().x;
                 text.append(&ws.nice_name(v), 0.0, body.clone());
-                if is_locked && worst(&data.issues[i]).is_some() {
+                if is_locked && data.severity(i).is_some() {
                     text.append(&format!(" {}", icons::LOCKED), 0.0, egui::TextFormat { color: p.muted, ..body.clone() });
                 }
                 // Category too, so two copies of one resource in different folders can be told apart.
@@ -754,6 +862,7 @@ impl App {
     fn car_page(&mut self, ui: &mut Ui, data: &Loaded, i: usize, ctx: &egui::Context) {
         if self.thumbs_car != Some(i) {
             self.thumbs.clear();
+            (self.thumbs_tx, self.thumbs_rx) = channel();
             self.thumbs_car = Some(i);
         }
         let ws = &data.ws;
@@ -769,7 +878,7 @@ impl App {
         }
         ui.add_space(6.0);
         let issues = &data.issues[i];
-        let sound = data.sounds.get().map(|s| &s[i]);
+        let sound = data.sound(i);
         let sound_issues: Vec<_> = sound.into_iter().flat_map(|s| &s.issues).filter(|f| f.level != Level::Info).collect();
         let (notes, real): (Vec<&Issue>, Vec<&Issue>) = issues.iter().partition(|i| i.level == Level::Info);
         let levels = || real.iter().map(|i| i.level).chain(sound_issues.iter().map(|f| f.level));
@@ -785,6 +894,8 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match (errors, warnings) {
+                    (0, 0) if data.sounds.get().is_none() => ("Checking…".into(), p.muted),
+                    (0, 0) if data.sound_notice().is_some() => ("Sound check incomplete".into(), p.warn),
                     (0, 0) => (icons::label(icons::OK, "Ready"), p.good),
                     (0, w) => (icons::label(icons::WARNING, &format!("{w} warning{}", if w == 1 { "" } else { "s" })), p.warn),
                     (e, _) => (icons::label(icons::ERROR, &format!("{e} error{}", if e == 1 { "" } else { "s" })), p.bad),
@@ -851,7 +962,9 @@ impl App {
                     ui.label(theme::muted(health_summary(errors, warnings, notes.len())));
                 });
             });
-            if real.is_empty() && sound_issues.is_empty() {
+            if let Some(notice) = data.sound_notice() {
+                ui.colored_label(p.warn, notice);
+            } else if real.is_empty() && sound_issues.is_empty() {
                 ui.add_space(4.0);
                 ui.colored_label(p.good, icons::label(icons::OK, "No problems found. This car should spawn and work."));
             }
@@ -885,7 +998,7 @@ impl App {
             }
         });
         if let (Some(only), Some(data)) = (review, &self.data) {
-            self.review = Some(fix_review::Review::for_car(data, i, only));
+            self.review = Some(fix_review::Review::prepare(data, ui.ctx(), move |data| fix_review::Review::for_car(data, i, only)));
         }
         ui.add_space(14.0);
 
@@ -951,7 +1064,7 @@ impl App {
     fn summary(&self, ui: &mut Ui, data: &Loaded, i: usize) {
         let (ws, v) = (&data.ws, &data.ws.vehicles[i]);
         let p = theme::pal();
-        let sound = data.sounds.get().map(|s| &s[i]);
+        let sound = data.sound(i);
         let e = ws.vehicle_entry(v);
         let size = |f: Option<FileRef>| f.map(|f| ws.file(f).size).unwrap_or(0);
         let opt = |s: &Option<String>| s.clone().unwrap_or_else(|| "—".into());
@@ -1000,7 +1113,8 @@ impl App {
                 row("Textures", textures);
                 row("Handling", handling);
                 row("Handling ID", theme::tech(opt(&e.handling_id)));
-                row(&icons::label(icons::SOUND, "Engine sound"), engine_sound(ws, sound, e.audio_name.as_deref()).into());
+                let name = if data.sounds.get().is_some_and(|s| s.failed) { "Scan failed".into() } else { engine_sound(ws, sound, e.audio_name.as_deref()) };
+                row(&icons::label(icons::SOUND, "Engine sound"), name.into());
                 row("Model file size", mb(size(v.files.yft) + size(v.files.yft_hi)).into());
                 row("Texture file size", mb(size(v.files.ytd) + size(v.files.ytd_hi)).into());
             });
@@ -1083,7 +1197,12 @@ impl App {
                 }
                 match &s.detail {
                     Some(Detail::Yft(y)) => yft_view(ui, y, advanced),
-                    Some(Detail::Ytd { textures }) => texture_table(ui, textures, title, thumbs.as_ref()),
+                    Some(Detail::Ytd { textures }) => {
+                        if !textures.is_empty() && thumbs.as_ref().is_some_and(|t| t.len() < textures.len()) {
+                            ui.colored_label(level_style(Level::Warning).1, "Some texture previews could not be decoded.");
+                        }
+                        texture_table(ui, textures, title, thumbs.as_ref());
+                    }
                     None => {}
                 }
             }
@@ -1159,7 +1278,7 @@ fn texture_table(ui: &mut Ui, textures: &[TextureStats], id: &str, thumbs: Optio
     let total: u64 = textures.iter().map(|t| t.memory_bytes).sum();
     ui.label(format!("{} textures · {} of texture memory", textures.len(), mb(total)));
     let mut sorted: Vec<&TextureStats> = textures.iter().collect();
-    sorted.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+    sorted.sort_by_key(|t| std::cmp::Reverse(t.memory_bytes));
     egui::Grid::new(("tex", id)).num_columns(6).striped(true).spacing([20.0, 4.0]).show(ui, |ui| {
         for h in ["", "Name", "Size", "Format", "Mipmaps", "Memory"] {
             ui.label(RichText::new(h).strong());
@@ -1292,7 +1411,7 @@ fn clashes(conflicts: &[Conflict]) -> (usize, bool) {
 impl App {
     fn overview(&mut self, ui: &mut Ui, data: &Loaded) {
         let ws = &data.ws;
-        let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+        let count = |l: Level| (0..data.issues.len()).filter(|&i| data.severity(i) == Some(l)).count();
         let (errors, warnings) = (count(Level::Error), count(Level::Warning));
         let (clash_count, clash_error) = clashes(&data.conflicts);
         let p = theme::pal();
@@ -1369,6 +1488,13 @@ impl App {
             });
             let (audio_urgent, audio_calm): (Vec<_>, Vec<_>) = audio.into_iter().partition(|(_, l)| *l != Level::Info);
             rows.extend(audio_urgent.into_iter().map(|(s, _)| s));
+            if let Some(notice) = data.sound_notice() {
+                if data.sounds.get().is_some() {
+                    rows.push(step(icons::WARNING, p.warn, "Sound check incomplete".into(), &notice, "Reload", Some(Go::Reload)));
+                } else {
+                    rows.push(step(icons::SOUND, p.muted, notice, "Results will update when the audio scan finishes.", "", None));
+                }
+            }
             if n > 0 && errors == 0 && warnings == 0 && clash_count == 0 && rows.is_empty() {
                 rows.push(step(icons::OK, p.good, "Everything looks good".into(), &format!("All {} cars passed the checks.", thousands(n as u64)), "", None));
             }
@@ -1599,7 +1725,7 @@ fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

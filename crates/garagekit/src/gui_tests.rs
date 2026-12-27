@@ -245,6 +245,11 @@ fn click(h: &mut H, text: &str) {
     h.run_steps(10);
     find(h, text).click();
     settle(h);
+    if h.state().review.is_some() {
+        // A fast worker can finish on the last frame of settle(), while the
+        // modal is still sizing. Wait for its first fully drawn frame too.
+        wait(h, "the file review", |a| a.review.as_ref().is_none_or(|r| !r.preparing()));
+    }
 }
 
 /// Focuses a field, selects what's in it and types over it.
@@ -429,8 +434,8 @@ fn filters_count_problems_and_locked_cars() {
     loaded(&mut h, &f.root);
     let data = h.state().data.clone().unwrap();
     let n = data.ws.vehicles.len();
-    let errors = (0..n).filter(|&i| worst(&data.issues[i]) == Some(Level::Error)).count();
-    let warnings = (0..n).filter(|&i| worst(&data.issues[i]) == Some(Level::Warning)).count();
+    let errors = (0..n).filter(|&i| data.severity(i) == Some(Level::Error)).count();
+    let warnings = (0..n).filter(|&i| data.severity(i) == Some(Level::Warning)).count();
     let locked = data.ws.vehicles.iter().filter(|v| car_locked(&data.ws, v)).count();
     assert_eq!(locked, 1, "only lockd has an escrowed model");
     assert!(errors + warnings >= 3, "broken, missing and the duplicates have problems ({errors} + {warnings})");
@@ -620,7 +625,7 @@ fn health_card_matches_the_checks() {
         // The fixture has no add-on sounds, so the summary counts the checks only.
         let summary = health_summary(errors, real - errors, notes);
         assert_has(&h, "Health check");
-        assert!(labels(&h).iter().any(|l| *l == summary), "car {i}: {summary:?}");
+        assert!(labels(&h).contains(&summary), "car {i}: {summary:?}");
         let pill = match (errors, real - errors) {
             (0, 0) => "Ready".to_string(),
             (0, w) => format!("{w} warning{}", if w == 1 { "" } else { "s" }),
@@ -650,11 +655,11 @@ fn overview_tiles_and_resource_table_match_the_workspace() {
     let f = fixture();
     let mut h = harness([1600.0, 900.0]);
     loaded(&mut h, &f.root);
+    wait(&mut h, "the overview's livery action", |a| a.livery.cars.is_some());
     let data = h.state().data.clone().unwrap();
     let ws = &data.ws;
-    let count = |l: Level| data.issues.iter().filter(|i| worst(i) == Some(l)).count();
+    let count = |l: Level| (0..data.issues.len()).filter(|&i| data.severity(i) == Some(l)).count();
     let (errors, warnings) = (count(Level::Error), count(Level::Warning));
-    let l = labels(&h);
     assert_has(&h, &format!("{} cars in {} resources", ws.vehicles.len(), ws.resources.len()));
     assert_has(&h, &format!("{errors} car{} errors", if errors == 1 { " has" } else { "s have" }));
     assert_has(&h, &format!("{warnings} car{} warnings", if warnings == 1 { " has" } else { "s have" }));
@@ -668,14 +673,33 @@ fn overview_tiles_and_resource_table_match_the_workspace() {
     click(&mut h, "Show them");
     assert!(h.state().filter == Filter::Warnings);
 
+    // The optional livery action pushes the bottom of the nested table off screen.
+    // Its rows are virtualized, so inspect the initial rows and the ones after a scroll.
+    let mut pages = vec![labels(&h)];
+    let table = find(&h, "broken").rect().center();
+    for _ in 0..5 {
+        h.input_mut().events.push(egui::Event::PointerMoved(table));
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        pages.push(labels(&h));
+    }
+    settle(&mut h);
+    pages.push(labels(&h));
     // Table: for each resource, its name is followed by its car count and size.
     for (i, r) in ws.resources.iter().enumerate() {
         let cars = ws.vehicles.iter().filter(|v| v.res == i).count().to_string();
-        let found = l.windows(3).any(|w| w[0] == r.name && w[1] == cars && w[2] == mb(r.total_bytes));
+        let found = pages.iter().any(|page| page.windows(3).any(|w| w[0] == r.name && w[1] == cars && w[2] == mb(r.total_bytes)));
         assert!(found, "row for {} ({cars} cars, {})", r.name, mb(r.total_bytes));
     }
     let locked = ws.resources.iter().find(|r| r.name == "locked").unwrap();
-    assert!(l.contains(&icons::label(icons::LOCKED, &locked.escrowed_files().count().to_string())));
+    let count = icons::label(icons::LOCKED, &locked.escrowed_files().count().to_string());
+    assert!(pages.iter().any(|page| page.contains(&count)));
 }
 
 // ---------- pack page ----------
@@ -709,10 +733,10 @@ fn pack_select_check_and_build() {
     assert_has(&h, "2 selected");
 
     // Bad names block the check.
-    for bad in ["", "my pack", "pack!", "ünï"] {
+    for bad in ["", "my pack", "pack!", "ünï", "NuL", "com1", &"p".repeat(121)] {
         h.state_mut().pack.name = bad.into();
         settle(&mut h);
-        assert_has(&h, "Use only letters, numbers, - and _");
+        assert_has(&h, "Use 1–120 letters, numbers");
         assert!(disabled(&h, "Check pack"), "name {bad:?}");
     }
     // Typed into the real field.
@@ -739,6 +763,7 @@ fn pack_select_check_and_build() {
     let ctx = h.ctx.clone();
     let out = f.work.clone();
     h.state_mut().pack.build_into(out.clone(), &ctx);
+    exercise_write_guard(&mut h, &f.root, &out);
     wait(&mut h, "the pack build", |a| a.pack.building.is_none());
     match &h.state().pack.result {
         Some(Ok(p)) => assert_eq!(p, &[out.join("gk_test_pack")]),
@@ -806,27 +831,117 @@ fn pack_copy_button_after_a_build() {
 }
 
 #[test]
-fn pack_escrowed_resources_cannot_be_ticked() {
+fn mcp_setup_uses_the_open_folder_and_resets_its_optional_permissions() {
     let _s = serial();
     let f = fixture();
-    let mut h = harness([1280.0, 800.0]);
-    loaded(&mut h, &f.root);
+    for (width, height, dark) in [(800.0, 600.0, true), (1440.0, 900.0, false)] {
+        let mut h = harness([width, height]);
+        loaded(&mut h, &f.root);
+        h.state_mut().dark = dark;
+        theme::use_dark(&h.ctx.clone(), dark);
+        settle(&mut h);
+        click(&mut h, "MCP…");
+        // The test executable lives in deps/ without its packaged companion.
+        // Use a file in the disposable fixture. This dialog only formats JSON.
+        let server = f.work.join("garagekit-mcp.exe");
+        write(&server, b"file marker");
+        h.state_mut().mcp_setup.as_mut().unwrap().server = server;
+        settle(&mut h);
+        assert_has(&h, "Connect an AI client");
+        assert_has(&h, "READ ONLY");
+        assert_has(&h, &f.root.display().to_string());
+        let build = "Build packs in a separate folder";
+        let edit = "Allow conflict repairs with my confirmation";
+        check_layout(&mut h, "MCP", &[build, edit, "Copy MCP config", "Close"]);
+        snapshot(&mut h, if dark { "mcp_read_only_small" } else { "mcp_read_only_light" });
+        assert!(!disabled(&h, "Copy MCP config"));
+        click(&mut h, "Copy MCP config");
+        assert_has(&h, "Copied");
+        click(&mut h, build);
+        click(&mut h, edit);
+        assert!(!has(&h, "READ ONLY") && !has(&h, "Copied"));
+        assert!(disabled(&h, "Copy MCP config"));
+        assert_has(&h, "A Windows dialog asks before each edit");
+        snapshot(&mut h, if dark { "mcp_permissions_small" } else { "mcp_permissions_light" });
+        click(&mut h, "Close");
+        assert!(h.state().mcp_setup.is_none());
+        click(&mut h, "MCP…");
+        assert_has(&h, "READ ONLY");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(h.state().mcp_setup.is_none());
+    }
+}
+
+#[test]
+fn pack_ignores_escrowed_cars_and_sounds_and_rechecks_when_toggled() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("resources");
+    for (name, bytes) in [("tourer", "RSC7 free model"), ("coupe", "FXAP protected model")] {
+        let r = root.join(name);
+        write(&r.join("fxmanifest.lua"), MANIFEST);
+        write(&r.join("vehicles.meta"), vehicles_meta(name, name, name, "OBEY"));
+        write(&r.join(format!("stream/{name}.yft")), bytes);
+    }
+    let audio = root.join("audio");
+    write(&audio.join("fxmanifest.lua"), "files { 'sfx/dlc_engine/*.awc' }\ndata_file 'AUDIO_WAVEPACK' 'sfx/dlc_engine'\n");
+    write(&audio.join("sfx/dlc_engine/engine.awc"), b"waves");
+    write(&audio.join(".fxap"), b"");
+    let mut h = harness([800.0, 600.0]);
+    loaded(&mut h, &root);
     click(&mut h, "Packs");
-    let locked = checkbox(&h, "locked");
-    assert_eq!(locked.len(), 1);
-    assert!(locked[0].accesskit_node().is_disabled());
-    locked[0].click();
-    settle(&mut h);
-    assert!(h.state().pack.selected.is_empty());
-    // Even forced into the selection, the plan refuses it.
-    let li = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
-    let bi = ws(&h).resources.iter().position(|r| r.name == "broken").unwrap();
-    h.state_mut().pack.selected.extend([li, bi]);
-    settle(&mut h);
+    let toggle = "Ignore escrowed resources";
+    assert!(h.state().pack.ignore_escrowed);
+    assert_has(&h, "2 locked resources skipped");
+    assert_eq!(checkbox(&h, "tourer").len(), 1);
+    assert!(checkbox(&h, "coupe").is_empty() && checkbox(&h, "audio").is_empty());
+    click(&mut h, toggle);
+    click(&mut h, "Select all");
+    assert_eq!(h.state().pack.selected.len(), 3);
     check_pack(&mut h);
-    let plan = h.state().pack.plan.as_ref().unwrap();
-    assert!(plan.issues.iter().any(|i| i.level == Level::Error), "an escrowed resource can't be merged: {:?}", plan.issues.iter().map(|i| &i.text).collect::<Vec<_>>());
-    assert!(disabled(&h, "Build pack…"), "a plan with errors can't be built");
+    assert!(disabled(&h, "Build pack…"));
+    assert_has(&h, "coupe is escrowed");
+    assert_has(&h, "audio is escrowed");
+    snapshot(&mut h, "pack_escrow_blocked");
+
+    // Also drop selected locked rows outside the current search.
+    h.state_mut().pack.search = "tourer".into();
+    settle(&mut h);
+    click(&mut h, toggle);
+    assert_eq!(h.state().pack.selected.len(), 1);
+    assert!(h.state().pack.plan.as_ref().is_none_or(|p| !p.has_errors()), "the blocked plan is stale");
+    wait(&mut h, "the automatic recheck", |a| a.pack.plan.is_some());
+    assert!(!disabled(&h, "Build pack…"));
+    assert_eq!(h.state().pack.plan.as_ref().unwrap().packs.len(), 1);
+    snapshot(&mut h, "pack_escrow_ignored");
+    let ctx = h.ctx.clone();
+    let out = dir.path().join("out");
+    h.state_mut().pack.build_into(out.clone(), &ctx);
+    wait(&mut h, "the mixed pack build", |a| a.pack.building.is_none());
+    let packed = Workspace::load(&out);
+    assert_eq!(packed.resources.len(), 1);
+    assert_eq!(packed.vehicles.len(), 1);
+    assert_eq!(packed.vehicles[0].model, "tourer");
+    assert!(!packed.resources[0].is_escrowed());
+    assert!(packed.resources[0].files.iter().all(|f| !f.rel.contains("coupe") && !f.rel.ends_with(".awc")));
+    assert_eq!(fs::read(root.join("coupe/stream/coupe.yft")).unwrap(), b"FXAP protected model");
+    assert_eq!(fs::read(audio.join("sfx/dlc_engine/engine.awc")).unwrap(), b"waves");
+    assert!(audio.join(".fxap").exists());
+
+    click(&mut h, "Clear");
+    click(&mut h, toggle);
+    h.state_mut().pack.search = "coupe".into();
+    settle(&mut h);
+    click(&mut h, "Select all shown");
+    check_pack(&mut h);
+    assert!(disabled(&h, "Build pack…"));
+    click(&mut h, toggle);
+    assert!(h.state().pack.selected.is_empty() && h.state().pack.plan.is_none());
+    assert!(disabled(&h, "Check pack") && disabled(&h, "Build pack…"));
+    click(&mut h, toggle);
+    loaded(&mut h, &root);
+    assert!(!h.state().pack.ignore_escrowed, "a rescan keeps the preference");
 }
 
 #[test]
@@ -838,8 +953,10 @@ fn pack_select_all_skips_locked_and_follows_the_filter() {
     click(&mut h, "Packs");
     click(&mut h, "Select all");
     let locked = ws(&h).resources.iter().position(|r| r.name == "locked").unwrap();
-    let rows = h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count();
-    assert_eq!(h.state().pack.selected.len(), rows - 2, "every row but the locked one and the second alpha");
+    let rows = checkbox(&h, "").len() - 1; // Exclude the escrow preference itself.
+    assert_eq!(h.state().pack.selected.len(), rows - 1, "all visible resources except the second alpha");
+    assert_has(&h, "1 locked resource skipped");
+    assert!(checkbox(&h, "locked").is_empty());
     assert!(!h.state().pack.selected.contains(&locked));
     assert_eq!(h.state().pack.selected.iter().filter(|&&i| ws(&h).resources[i].name == "alpha").count(), 1, "one copy of a duplicated resource");
     click(&mut h, "Clear");
@@ -859,7 +976,8 @@ fn pack_advanced_details_and_filter() {
     click(&mut h, "Packs");
     h.state_mut().pack.search = "BROK".into();
     settle(&mut h);
-    assert_eq!(h.query_all_by(|n| n.role() == egui::accesskit::Role::CheckBox).count(), 1);
+    assert_eq!(checkbox(&h, "broken").len(), 1);
+    assert_eq!(checkbox(&h, "").len(), 2, "filter result and escrow preference");
     h.state_mut().pack.search.clear();
     let (a, b) = (ws(&h).resources.iter().position(|r| r.name == "broken").unwrap(), ws(&h).resources.iter().position(|r| r.name == "missing").unwrap());
     h.state_mut().pack.selected.extend([a, b]);
@@ -988,7 +1106,7 @@ fn liveries_rows_status_edits_remove_and_clear() {
     let names: Vec<String> = l.check.as_ref().unwrap().items.iter().map(|i| i.model_name.clone().unwrap()).collect();
     assert_ne!(names[0], names[1]);
     for n in &names {
-        assert_has(&h, &format!("{n}"));
+        assert_has(&h, n);
     }
     assert_has(&h, "64 × 48");
     assert_has(&h, "red_flames.png");
@@ -1098,11 +1216,12 @@ fn liveries_make_into_a_new_folder() {
     h.state_mut().advanced = true;
     settle(&mut h);
     let g = h.state().livery.generation;
-    click(&mut h, "Also save the .dds textures");
     assert!(!h.state().livery.save_dds);
-    assert!(h.state().livery.generation > g, "toggling .dds by its label re-checks the job");
     click(&mut h, "Also save the .dds textures");
     assert!(h.state().livery.save_dds);
+    assert!(h.state().livery.generation > g, "toggling .dds by its label re-checks the job");
+    click(&mut h, "Also save the .dds textures");
+    assert!(!h.state().livery.save_dds);
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
 
     click(&mut h, "Make liveries");
@@ -1142,9 +1261,12 @@ fn liveries_make_into_the_resource() {
     wait(&mut h, "the check", |a| a.livery.check.as_ref().is_some_and(Check::is_ok) && a.livery.checked_generation == a.livery.generation);
     let before = fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap();
     click(&mut h, "Make liveries");
+    exercise_write_guard(&mut h, &f.root, &f.work);
     wait(&mut h, "make", |a| !a.livery.running);
     let Some(Ok(r)) = &h.state().livery.report else { panic!("make failed: {:?}", h.state().livery.report) };
     assert!(!r.backups.is_empty(), "changed files are backed up");
+    assert!(r.instructions_path.with_file_name("RESTORE.txt").is_file());
+    assert_has(&h, "Undo instructions");
     assert_ne!(fs::read(f.root.join("[cars]/livcar/carcols.meta")).unwrap(), before, "the kit got the new livery");
     assert_has(&h, "Done:");
     // Reload sees the new livery.
@@ -1373,7 +1495,7 @@ fn every_page_at_the_minimum_window_size() {
         settle(&mut h);
         snapshot(&mut h, &format!("small_overview_{mode}"));
         let first = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Show the")).expect("the first Next step's button");
-        check(&mut h, "overview", &["Reload", "Overview", "Packs", "Liveries", "Advanced", "Scan again", "All", "1 locked", &first]);
+        check(&mut h, "overview", &["Reload", "MCP…", "Overview", "Packs", "Liveries", "Advanced", "Scan again", "All", "1 locked", &first]);
 
         for tab in TABS {
             h.state_mut().advanced = true;
@@ -1387,7 +1509,7 @@ fn every_page_at_the_minimum_window_size() {
 
         click(&mut h, "Packs");
         snapshot(&mut h, &format!("small_pack_{mode}"));
-        check(&mut h, "packs", &["Check pack", "Build pack…", "Select all", "Clear"]);
+        check(&mut h, "packs", &["Ignore escrowed resources", "Check pack", "Build pack…", "Select all", "Clear"]);
 
         click(&mut h, "Liveries");
         if f.liveries {
@@ -1397,7 +1519,7 @@ fn every_page_at_the_minimum_window_size() {
                 wait(&mut h, "thumbnail", |a| !a.livery.thumbs.is_empty() && a.livery.check.is_some());
             }
             snapshot(&mut h, &format!("small_liveries_{mode}"));
-            check(&mut h, "liveries", &["Make liveries", "Add images", "New folder", "Into resource"]);
+            check(&mut h, "liveries", &["Make liveries", "Add images…", "New folder", "Into resource"]);
         }
         h.state_mut().page = Page::Home;
     }
@@ -1558,7 +1680,7 @@ fn fix_everything_on_a_copy() {
     ready(&mut h);
     let tally = |d: &Loaded| {
         let n = d.ws.vehicles.len();
-        let worst_is = |l| (0..n).filter(|&i| worst(&d.issues[i]) == Some(l)).count();
+        let worst_is = |l| (0..n).filter(|&i| d.severity(i) == Some(l)).count();
         (worst_is(Level::Error), worst_is(Level::Warning), (0..n).filter(|&i| fix_review::Review::count(d, i) > 0).count())
     };
     let before = tally(&h.state().data.clone().unwrap());
@@ -1619,6 +1741,7 @@ fn fix_everything_on_a_copy() {
     eprintln!("
 {} cars, {ok} changes made, {} failed, in {:.0?}", tried.len(), failed.len(), t.elapsed());
     eprintln!("cars with errors {} -> {}, with warnings {} -> {}, with fixes offered {} -> {}", before.0, after.0, before.1, after.1, before.2, after.2);
+    assert!(failed.is_empty(), "repairs failed: {failed:?}");
     assert!(after.0 <= before.0, "no fix may add errors");
 }
 
@@ -1702,6 +1825,54 @@ fn a_crashed_folder_scan_shows_an_error_with_retry() {
     wait(&mut h, "the folder scan", |a| a.data.is_some());
 }
 
+fn exercise_write_guard(h: &mut H, root: &Path, other: &Path) {
+    let ctx = h.ctx.clone();
+    assert!(h.state().write_status().is_some());
+    h.state_mut().open(root.to_owned(), &ctx);
+    h.state_mut().open(other.to_owned(), &ctx);
+    assert!(h.state().write_status().is_some() && h.state().loading.is_none());
+    h.input_mut().dropped_files.push(Arc::new(Dropped(other.to_owned())));
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.step();
+    assert!(h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))));
+    assert_eq!(h.state().folder.as_deref(), Some(root));
+    assert!(h.state().loading.is_none());
+}
+
+#[test]
+fn active_writes_keep_the_folder_receivers_and_cancel_close() {
+    let _s = serial();
+    let f = fixture();
+    let mut h = harness([1280.0, 800.0]);
+    loaded(&mut h, &f.root);
+    let ctx = h.ctx.clone();
+    let (tx, rx) = channel();
+    h.state_mut().pack.building = Some(rx);
+    for other in [&f.root, &f.work] {
+        h.state_mut().open(other.clone(), &ctx);
+        assert!(h.state().pack.building.is_some());
+        assert!(h.state().loading.is_none());
+    }
+    h.input_mut().dropped_files.push(Arc::new(Dropped(f.work.clone())));
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.step();
+    assert!(h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))));
+    assert!(h.state().folder.as_ref() == Some(&f.root) && h.state().page == Page::Packs);
+    assert!(disabled(&h, "Reload"));
+    tx.send(Ok(vec![f.work.join("done")])).unwrap();
+    settle(&mut h);
+    assert!(matches!(&h.state().pack.result, Some(Ok(paths)) if paths[0].ends_with("done")));
+    h.state_mut().livery.running = true;
+    h.state_mut().open(f.work.clone(), &ctx);
+    h.input_mut().dropped_files.push(Arc::new(Dropped(f.work.clone())));
+    h.step();
+    assert!(h.state().livery.running && h.state().page == Page::Liveries);
+    assert!(h.state().folder.as_ref() == Some(&f.root) && h.state().loading.is_none());
+    h.state_mut().livery.running = false;
+    h.state_mut().open(f.root.clone(), &ctx);
+    assert!(h.state().loading.is_some());
+}
+
 #[test]
 fn a_crashed_pack_build_stops_the_spinner() {
     let _s = serial();
@@ -1716,6 +1887,55 @@ fn a_crashed_pack_build_stops_the_spinner() {
     assert!(h.state().pack.building.is_none());
     assert!(matches!(&h.state().pack.result, Some(Err(e)) if e.contains("stopped unexpectedly")));
     assert!(!has(&h, "Writing…"));
+}
+
+#[test]
+fn sound_only_warnings_reach_the_overview_filters_and_car() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let car = dir.path().join("sound");
+    write(&car.join("fxmanifest.lua"), MANIFEST);
+    write(&car.join("vehicles.meta"), vehicles_meta("sample", "SAMPLE", "sample", "OBEY"));
+    let mut data = Loaded::new(Workspace::load(dir.path()));
+    data.issues[0].clear();
+    let mut h = harness([1280.0, 800.0]);
+    h.state_mut().folder = Some(dir.path().to_owned());
+    let data = Arc::new(data);
+    h.state_mut().data = Some(data.clone());
+    settle(&mut h);
+    assert!(!has(&h, "Everything looks good"));
+    let finding = garagekit_meta::sounds::SoundFinding {
+        car: 0, kind: garagekit_meta::sounds::SoundKind::MissingSound, level: Level::Warning,
+        sound: "missing".into(), text: "Engine sound needs review".into(), places: vec![], suggested_sound: None,
+    };
+    assert!(data.sounds.set(SoundScan {
+        cars: vec![SoundInfo { name: "missing".into(), source: SoundSource::BaseGameOrUnknown, issues: vec![finding] }],
+        unreadable: vec!["sound/broken.awc".into()], failed: false,
+    }).is_ok());
+    settle(&mut h);
+    assert_eq!(data.severity(0), Some(Level::Warning));
+    assert_has(&h, "1 car has warnings");
+    assert_has(&h, "Sound check incomplete");
+    assert_has(&h, "sound/broken.awc");
+    h.state_mut().filter = Filter::Warnings;
+    settle(&mut h);
+    assert_eq!(car_count_line(&h), "1 of 1 cars");
+    h.state_mut().selected = Some(0);
+    settle(&mut h);
+    assert_has(&h, "Engine sound needs review");
+    assert!(!has(&h, "No problems found"));
+}
+
+#[test]
+fn missing_asset_worker_finishes_with_an_error_instead_of_spinning() {
+    let _s = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = harness([1280.0, 800.0]);
+    let ctx = h.ctx.clone();
+    let file = dir.path().join("unreadable.unknown");
+    h.state_mut().stats_for(file.clone(), &ctx);
+    wait(&mut h, "the asset read failure", |a| a.stats.get(&file).is_some_and(Option::is_some));
+    assert_eq!(h.state().stats[&file].as_ref().unwrap().status, StatsStatus::Error);
 }
 
 #[test]
@@ -1815,6 +2035,7 @@ fn pack_errors_are_fixed_in_the_pack_copy() {
         let r = root.join(name);
         write(&r.join("fxmanifest.lua"), "fx_version 'cerulean'
 game 'gta5'
+files { '*.meta' }
 data_file 'CARCOLS_FILE' 'carcols.meta'
 data_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'
 ");
@@ -1856,17 +2077,11 @@ data_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'
     assert!(packed.contains("<id value=\"50000\"/>"), "{packed}");
     assert_eq!(fs::read_to_string(root.join("kitb/carcols.meta")).unwrap(), original, "the original is untouched");
 
-    // Undo brings the error back; accepting it instead lets the pack build too.
+    // Undo brings the error back. Two different definitions must never be accepted together.
     click(&mut h, icons::UNDO);
     wait(&mut h, "the check after undo", |a| a.pack.plan.is_some());
     assert!(h.state().pack.fixes.is_empty() && h.state().pack.plan.as_ref().unwrap().has_errors());
-    click(&mut h, "Pack it anyway (the first one wins)");
-    wait(&mut h, "the check after accepting", |a| a.pack.plan.is_some());
-    assert!(!h.state().pack.plan.as_ref().unwrap().has_errors());
-    assert_has(&h, "Packed anyway, as you chose");
-    // Leaving a resource out unticks it.
-    click(&mut h, icons::UNDO);
-    wait(&mut h, "the check after undo", |a| a.pack.plan.is_some());
+    assert!(!has(&h, "Pack it anyway"));
     click(&mut h, "Leave kitb out");
     let kb = ws(&h).resources.iter().position(|r| r.name == "kitb").unwrap();
     assert!(!h.state().pack.selected.contains(&kb));
@@ -1971,6 +2186,7 @@ fn copies_are_left_out_and_shared_names_renamed() {
     let root = dir.path().join("resources");
     for (path, model, mass) in [("cars", "dupe", "1400.0"), ("ref/old/cars", "dupe", "1400.0"), ("other", "othercar", "900.0")] {
         let r = root.join(path);
+        write(&r.join("version.txt"), if path == "cars" { "copy A" } else { "copy B" });
         write(&r.join("fxmanifest.lua"), "files { 'vehicles.meta', 'handling.meta' }\ndata_file 'VEHICLE_METADATA_FILE' 'vehicles.meta'\ndata_file 'HANDLING_FILE' 'handling.meta'\n");
         write(&r.join("vehicles.meta"), format!("<CVehicleModelInfo__InitDataList>\n  <InitDatas>\n    <Item>\n      <modelName>{model}</modelName>\n      <handlingId>SHARED</handlingId>\n    </Item>\n  </InitDatas>\n</CVehicleModelInfo__InitDataList>\n"));
         write(&r.join("handling.meta"), format!("<CHandlingDataMgr>\n  <HandlingData>\n    <Item type=\"CHandlingData\">\n      <handlingName>SHARED</handlingName>\n      <fMass value=\"{mass}\" />\n    </Item>\n  </HandlingData>\n</CHandlingDataMgr>\n"));
@@ -1985,7 +2201,8 @@ fn copies_are_left_out_and_shared_names_renamed() {
     let b = labels(&h).into_iter().map(|l| plain(&l)).find(|l| l.starts_with("Fix ") && l.ends_with('…')).expect("the Fix problems button");
     click(&mut h, &b);
     assert_has(&h, "Stop counting the copy of cars in ref/old/cars");
-    // Different files (none here): the user says which copy the server starts, so it starts unticked.
+    // Same-size, different contents. Let the user say which copy the server starts.
+    assert_has(&h, "version.txt differs in content.");
     assert_has(&h, "Apply 0 fixes");
     click(&mut h, "Stop counting the copy of cars in ref/old/cars");
     snapshot(&mut h, "copy-skip-review");
@@ -1997,7 +2214,7 @@ fn copies_are_left_out_and_shared_names_renamed() {
     click(&mut h, "Close");
     wait(&mut h, "the reload", |a| a.loading.is_none() && a.review.is_none());
     assert_eq!(files(&copy), before, "skipping a copy changes no file");
-    assert_eq!(h.state().skipped, [copy.clone()]);
+    assert_eq!(h.state().skipped, std::slice::from_ref(&copy));
     assert!(ws(&h).resources.iter().all(|r| r.root != copy), "the copy isn't scanned");
 
     // The handling name the two real resources still share gets a new one, with the car that uses it.
